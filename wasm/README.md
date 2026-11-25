@@ -97,9 +97,9 @@ inference from its size, not something isolated.
 An input file asks for it as `run.device = "webgpu"`. A build carries one backend, and
 `lucifer --version` names it. Asking a build for the other one is refused by name.
 
-It carries the averaged step under the slices propagator: the field set (harmonic
-members, or two polarization planes), the chamber wake, the source filter, slippage and
-slice migration. It refuses, with a reason: the spectral propagator, the unaveraged mode
+It carries the averaged step and the unaveraged mode under the slices propagator: the
+field set (harmonic members, or two polarization planes), the chamber wake, the source
+filter, slippage and slice migration. It refuses, with a reason: the spectral propagator
 and per-pass timing.
 
 ### What was measured (2026-11-25, Apple M2 Max, Chrome 158)
@@ -122,14 +122,14 @@ difference is in how Dawn compiles it, which WGSL gives no switch for. The cause
 isolated further.
 
 **The device checks pass as far as the backend goes.** `tests/scripts/check_device.py
---device webgpu` against the native build passes 142 checks and fails one, inside the
+--device webgpu` against the native build passes 203 checks and fails one, inside the
 ceilings recorded for Metal: the steady and the time-dependent lockstep levels, the
 transverse rows among them at 3.3e-7 to 4.9e-7 under a ceiling of 1.0e-6, the read-only
 proof, the mutation, the freerun and production exit power (4.0e-4 against a band of
 1.6e-3), the refusals, harmonics 1 and 3, two polarization planes, slice migration, two
-runs agreeing bit for bit, and the deposit's accuracy and quantum. It stops at the
-unaveraged mode, which the backend refuses, so the script's spectral and chamber-wake
-parts after it are not reached.
+runs agreeing bit for bit, the deposit's accuracy and quantum, and the unaveraged mode
+with its ledger. It stops at the spectral propagator, which the backend refuses, so the
+script's chamber-wake part after it is not reached.
 
 The one failure is `deposit accuracy, charge in few cells`, 8.9e-6 against the float
 deposit's recorded 6.89e-6. The Metal backend fails the same check on this machine, at
@@ -172,9 +172,15 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
   the next step, a sync reads everything back, and a download with no sync before it
   reads its own slice or plane. Without that last part the slippage's one plane a step
   brought the whole record back, and the walk took about twice as long.
-- **Eight storage buffers.** The push reads the particles, the field, the rotators and
-  the wake, nine buffers in Metal and one more than WebGPU promises. The wake's
-  decrement a slice rides at the end of the rotators' buffer.
+- **Eight storage buffers.** WebGPU promises eight a kernel, and Metal's unaveraged kick
+  binds eleven and its push nine. A particle's four transverse coordinates are one
+  buffer of four floats here, and the wake's decrement a slice rides at the end of the
+  rotators' buffer.
+- **A submission a substep.** Metal binds a substep's stage factors and carrier rotators
+  at an offset into their buffers. Here the kernels take an index from their uniform,
+  and a uniform's value changes between submissions, so an unaveraged record step is one
+  submission a substep and not one in all. `examples/unaveraged` in Chrome walks in
+  0.85 s, against 6.9 s on one WebAssembly thread.
 - **JSPI through Fortran.** Tested before the backend existed: a run suspended 1105
   times from inside `take_stats_record` and finished with the same output. It adds
   nothing measurable to the module's size.
@@ -186,9 +192,10 @@ clearly faster than one WebAssembly thread at grid 256: the first holds for ever
 quantity but the transverse map, which is within a factor of three, and the second
 holds by 13 to 34 times on the SASE windows.
 
-What is left for a full backend is the rest of `lucifer_metal.mm`: the spectral
-propagator's pass along tau and its bank, and the three unaveraged kernels with the
-ledger's reductions. Neither needs a WebGPU feature the backend does not already use.
+What is left for a full backend is the spectral propagator: `lucifer_metal.mm`'s pass
+along tau with its bank and sponge, the remainder pass of the unaveraged mode under it,
+and the field-energy reduction of that mode's ledger. It needs no WebGPU feature the
+backend does not already use.
 The pass along tau is the one with a limit to watch: its transform lives in workgroup
 storage, so a device at the default 16384 bytes carries half the planes along tau that
 Metal does.

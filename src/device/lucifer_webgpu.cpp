@@ -2,14 +2,15 @@
 // standard webgpu.h: it builds natively with Dawn and for the browser with Emscripten's
 // emdawnwebgpu port, where a wait on the device suspends the WebAssembly stack (JSPI).
 //
-// It carries the averaged step under the slices propagator: the field set (harmonic
-// members, or two polarization planes), the chamber wake and the source filter, one
-// plane a slice. What else the Metal backend carries is refused with a reason: the
-// spectral propagator, the unaveraged mode and per-pass timing.
+// It carries the averaged step and the unaveraged mode under the slices propagator: the
+// field set (harmonic members, or two polarization planes), the chamber wake and the
+// source filter, one plane a slice. What else the Metal backend carries is refused with
+// a reason: the spectral propagator and per-pass timing.
 //
 // The kernels are lucifer_metal.mm's, transcribed to WGSL: trk_half, push, zero_src,
-// deposit and the four-pass transform, with the same shapes. Three things differ from
-// that file, and they are what a reader should check first.
+// deposit, unavg_push, unavg_kick, unavg_spont and the four-pass transform, with the same
+// shapes. Four things differ from that file, and they are what a reader should check
+// first.
 //
 //   64-bit integers. WGSL has none, so the phase accumulator and the fixed-point source
 //   are pairs of 32-bit words with the carries written out (f2i64, add64, i64f). The
@@ -23,6 +24,12 @@
 //   transfers are copies of disjoint regions of host memory. A download with no sync
 //   before it, which the contract makes a serial call, reads its own slice or plane
 //   alone, so the slippage's one plane a step does not bring the whole record back.
+//
+//   Eight storage buffers a kernel, which is what WebGPU promises. The four transverse
+//   coordinates of a particle are one buffer of (x, px, y, py), where Metal has four,
+//   and the chamber wake rides at the end of the rotators' buffer. A substep's stage
+//   factors and carrier rotators are reached by an index in the kernel's uniform, where
+//   Metal binds the buffer at an offset, so a record step is one submission a substep.
 //
 //   Precise math. WGSL offers no switch for it, so a compiler below this may fuse a
 //   product with an addition. The backend is therefore judged by the lockstep
@@ -115,12 +122,9 @@ struct TrkPar {
   ax: f32, ay: f32,
   n: u32, helical: u32, leading: u32,
 }
-@group(0) @binding(0) var<storage, read_write> X: array<f32>;
-@group(0) @binding(1) var<storage, read_write> PX: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(3) var<storage, read_write> PY: array<f32>;
-@group(0) @binding(4) var<storage, read> G: array<f32>;
-@group(0) @binding(5) var<uniform> P: TrkPar;
+@group(0) @binding(0) var<storage, read_write> T: array<vec4f>;   // x, px, y, py
+@group(0) @binding(1) var<storage, read> G: array<f32>;
+@group(0) @binding(2) var<uniform> P: TrkPar;
 
 // quad_mat2_calc: k1 > 0 defocuses.
 fn quad_map(k1: f32, length: f32, rel_p: f32, v: vec2f) -> vec2f {
@@ -146,10 +150,11 @@ fn quad_map(k1: f32, length: f32, rel_p: f32, v: vec2f) -> vec2f {
 fn trk_half(@builtin(global_invocation_id) id: vec3u) {
   let gid = id.x;
   if (gid >= P.n) { return; }
-  var x = X[gid];
-  var px = PX[gid];
-  var y = Y[gid];
-  var py = PY[gid];
+  let t0 = T[gid];
+  var x = t0.x;
+  var px = t0.y;
+  var y = t0.z;
+  var py = t0.w;
   let rel_p = 1.0 + G[gid] * P.inv_e0;
   let k1xx = P.k1x / (rel_p * rel_p);
   let k1yy = P.k1y / (rel_p * rel_p);
@@ -186,8 +191,7 @@ fn trk_half(@builtin(global_invocation_id) id: vec3u) {
     px = t;
   }
   if (offset) { x += P.ax; y += P.ay; }
-  X[gid] = x;  PX[gid] = px;
-  Y[gid] = y;  PY[gid] = py;
+  T[gid] = vec4f(x, px, y, py);
 }
 )WGSL";
 
@@ -202,17 +206,13 @@ struct PushPar {
 }
 @group(0) @binding(0) var<storage, read_write> G: array<f32>;
 @group(0) @binding(1) var<storage, read_write> U: array<u32>;
-@group(0) @binding(2) var<storage, read> X: array<f32>;
-@group(0) @binding(3) var<storage, read> Y: array<f32>;
-@group(0) @binding(4) var<storage, read> PX: array<f32>;
-@group(0) @binding(5) var<storage, read> PY: array<f32>;
-@group(0) @binding(6) var<storage, read> F: array<vec2f>;
+@group(0) @binding(2) var<storage, read> T: array<vec4f>;   // x, px, y, py
+@group(0) @binding(3) var<storage, read> F: array<vec2f>;
 // The rotators, member-major over slices, and after them the chamber wake's decrement of
-// gamma a slice in the x of one more entry each. The wake rides here so that the push
-// binds eight storage buffers, the number WebGPU promises.
-@group(0) @binding(7) var<storage, read> BASE: array<vec2f>;
-@group(0) @binding(8) var<uniform> P: PushPar;
-@group(0) @binding(9) var<uniform> S: SetPar;
+// gamma a slice in the x of one more entry each.
+@group(0) @binding(4) var<storage, read> BASE: array<vec2f>;
+@group(0) @binding(5) var<uniform> P: PushPar;
+@group(0) @binding(6) var<uniform> S: SetPar;
 
 struct Acc { gg: f32, pp: f32 }
 alias RP = array<vec2f, 9>;
@@ -244,10 +244,11 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
   let gid = id.x;
   if (gid >= P.n) { return; }
   let is = gid / P.npart;
-  let x = X[gid];
-  let y = Y[gid];
-  let px = PX[gid];
-  let py = PY[gid];
+  let t0 = T[gid];
+  let x = t0.x;
+  let px = t0.y;
+  let y = t0.z;
+  let py = t0.w;
 
   var ddx = x - P.ax;
   var ddy = y - P.ay;
@@ -335,15 +336,14 @@ struct DepPar {
   ngrid: u32, npart: u32, nslice: u32, first: u32, mutate: u32, nplane: u32, n: u32, nf: u32,
 }
 @group(0) @binding(0) var<storage, read_write> S: array<atomic<u32>>;
-@group(0) @binding(1) var<storage, read> X: array<f32>;
-@group(0) @binding(2) var<storage, read> Y: array<f32>;
-@group(0) @binding(3) var<storage, read> G: array<f32>;
-@group(0) @binding(4) var<storage, read> U: array<u32>;
-@group(0) @binding(5) var<storage, read> W: array<f32>;
-@group(0) @binding(6) var<storage, read> BASE: array<vec2f>;
-@group(0) @binding(7) var<uniform> P: DepPar;
-@group(0) @binding(8) var<storage, read_write> FAULT: array<atomic<u32>>;
-@group(0) @binding(9) var<uniform> SP: SetPar;
+@group(0) @binding(1) var<storage, read> T: array<vec4f>;   // x, px, y, py
+@group(0) @binding(2) var<storage, read> G: array<f32>;
+@group(0) @binding(3) var<storage, read> U: array<u32>;
+@group(0) @binding(4) var<storage, read> W: array<f32>;
+@group(0) @binding(5) var<storage, read> BASE: array<vec2f>;
+@group(0) @binding(6) var<uniform> P: DepPar;
+@group(0) @binding(7) var<storage, read_write> FAULT: array<atomic<u32>>;
+@group(0) @binding(8) var<uniform> SP: SetPar;
 
 // One real addend into a 64-bit accumulator of two words. Every low addend is unsigned,
 // so the carries are a property of the sum and the order threads arrive does not reach
@@ -386,8 +386,8 @@ fn deposit(@builtin(global_invocation_id) id: vec3u) {
   let gid = id.x;
   if (gid >= P.n) { return; }
   let is = gid / P.npart;
-  let x = X[gid];
-  let y = Y[gid];
+  let x = T[gid].x;
+  let y = T[gid].z;
   if (!(x > -P.gridmax && x < P.gridmax && y > -P.gridmax && y < P.gridmax)) { return; }
 
   var wx = (x + P.gridmax) / P.dgrid;
@@ -428,6 +428,325 @@ fn deposit(@builtin(global_invocation_id) id: vec3u) {
     let cp = cmul(vec2f(-b.y, b.x), vec2f(cos(dm), -sin(dm))) * ppart;
     scatter4((m * P.nplane + fs) * P.ngrid * P.ngrid + cell, wx, wy, cp);
   }
+}
+)WGSL";
+
+// The unaveraged mode's own kernels, lucifer_metal.mm's unavg_push, unavg_kick and
+// unavg_spont. px and py of a particle hold the kinetic momenta ux and uy in this
+// chart, and the phase accumulator the lag, as lucifer_device.h states.
+const char *kUnavgPar = R"WGSL(
+struct UnavgPar {
+  h: f32, dsub: f32, ks: f32, ku: f32, aw: f32, cos_t: f32, sin_t: f32,
+  ax: f32, ay: f32, kxb: f32, kyb: f32, kick_bx: f32, kick_by: f32,
+  gam0: f32, beta0: f32, g0inv2: f32, me: f32,
+  gridmax: f32, dgrid: f32, scl_u: f32, dscale: f32, u_bound: f32,
+  ngrid: u32, npart: u32, nslice: u32, first: u32, helical: u32, mutate: u32, npol: u32,
+  field_general: u32,
+  pstride: u32,   // planes a polarization block spans
+  n: u32,
+  fq_base: u32,   // where this half push's four stage factors start in FQ
+  cb_base: u32,   // where this substep's carrier rotators start in CB
+}
+)WGSL";
+
+const char *kUPush = R"WGSL(
+@group(0) @binding(0) var<storage, read_write> T: array<vec4f>;   // x, ux, y, uy
+@group(0) @binding(1) var<storage, read_write> U: array<u32>;
+@group(0) @binding(2) var<storage, read> G: array<f32>;
+@group(0) @binding(3) var<storage, read> FQ: array<vec4f>;
+@group(0) @binding(4) var<uniform> P: UnavgPar;
+
+struct U5 { x: f32, y: f32, ux: f32, uy: f32, tau: f32 }
+
+fn u5axpy(a: U5, s: f32, b: U5) -> U5 {
+  return U5(a.x + s * b.x, a.y + s * b.y, a.ux + s * b.ux, a.uy + s * b.uy, a.tau + s * b.tau);
+}
+
+// fel_unavg_bfield_general, term for term: the offset, Bmad's kx with its ky, and the
+// kick field, for an element that has any of the three.
+fn ubfield_general(x: f32, y: f32, fq: vec4f) -> vec3f {
+  var xl = x - P.ax;
+  var yl = y - P.ay;
+  if (P.sin_t != 0.0) {
+    let t = P.cos_t * xl + P.sin_t * yl;
+    yl = -P.sin_t * xl + P.cos_t * yl;
+    xl = t;
+  }
+  let g = fq.x;
+  let gp = fq.y;
+  let c_u = fq.z;
+  let s_u = fq.w;
+  var bx: f32;
+  var by: f32;
+  var bz: f32;
+  if (P.helical != 0u) {
+    let a0 = P.aw;
+    let fperp = 1.0 + (P.ku * P.ku / 4.0) * (xl * xl + yl * yl);
+    bx = -a0 * (gp * s_u + g * P.ku * c_u) * fperp;
+    by = a0 * (gp * c_u - g * P.ku * s_u) * fperp;
+    bz = a0 * g * (P.ku * P.ku / 2.0) * (s_u * xl - c_u * yl);
+  } else {
+    let a0 = sqrt(2.0) * P.aw;
+    let ds_fac = gp * c_u - g * P.ku * s_u;
+    let ckx = cos(P.kxb * xl);
+    let skx = sin(P.kxb * xl);
+    let chy = cosh(P.kyb * yl);
+    let shy = sinh(P.kyb * yl);
+    bx = -a0 * ds_fac * (P.kxb / P.kyb) * skx * shy;
+    by = a0 * ds_fac * ckx * chy;
+    bz = -a0 * g * c_u * (P.ku * P.ku / P.kyb) * ckx * shy;
+  }
+  if (P.sin_t != 0.0) {
+    let bt = P.cos_t * bx - P.sin_t * by;
+    by = P.sin_t * bx + P.cos_t * by;
+    bx = bt;
+  }
+  return vec3f(bx + P.kick_bx, by + P.kick_by, bz);
+}
+
+// fel_unavg_bfield, term for term, with the four s-dependent factors arriving in fq.
+fn ubfield(x: f32, y: f32, fq: vec4f) -> vec3f {
+  if (P.field_general != 0u) { return ubfield_general(x, y, fq); }
+  var xl = x;
+  var yl = y;
+  if (P.sin_t != 0.0) {
+    xl = P.cos_t * x + P.sin_t * y;
+    yl = -P.sin_t * x + P.cos_t * y;
+  }
+  let g = fq.x;
+  let gp = fq.y;
+  let c_u = fq.z;
+  let s_u = fq.w;
+  var bx: f32;
+  var by: f32;
+  var bz: f32;
+  if (P.helical != 0u) {
+    let a0 = P.aw;
+    let fperp = 1.0 + (P.ku * P.ku / 4.0) * (xl * xl + yl * yl);
+    bx = -a0 * (gp * s_u + g * P.ku * c_u) * fperp;
+    by = a0 * (gp * c_u - g * P.ku * s_u) * fperp;
+    bz = a0 * g * (P.ku * P.ku / 2.0) * (s_u * xl - c_u * yl);
+  } else {
+    let a0 = sqrt(2.0) * P.aw;
+    bx = 0.0;
+    by = a0 * (gp * c_u - g * P.ku * s_u) * cosh(P.ku * yl);
+    bz = -a0 * g * c_u * P.ku * sinh(P.ku * yl);
+  }
+  if (P.sin_t != 0.0) {
+    let bt = P.cos_t * bx - P.sin_t * by;
+    by = P.sin_t * bx + P.cos_t * by;
+    bx = bt;
+  }
+  return vec3f(bx, by, bz);
+}
+
+// unavg_ode with fel_fp32_unavg_ode's reformulation of the lag's line: the identity
+// 1/ra - 1/rb = (a - b)/(ra rb (ra + rb)) moves the cancellation of gamma/u_s against
+// 1/beta0 into a difference of two small like quantities.
+fn uode(y: U5, fq: vec4f, goff: f32) -> U5 {
+  let gam = P.gam0 + goff;
+  let b = ubfield(y.x, y.y, fq);
+  let us = sqrt(gam * gam - 1.0 - y.ux * y.ux - y.uy * y.uy);
+  let aa = (1.0 + y.ux * y.ux + y.uy * y.uy) / (gam * gam);
+  let ra = us / gam;
+  return U5(y.ux / us, y.uy / us, b.y - y.uy * b.z / us, -b.x + y.ux * b.z / us,
+            (aa - P.g0inv2) / (ra * P.beta0 * (ra + P.beta0)));
+}
+
+@compute @workgroup_size(256)
+fn unavg_push(@builtin(global_invocation_id) id: vec3u) {
+  let gid = id.x;
+  if (gid >= P.n) { return; }
+  let t0 = T[gid];
+  let y0 = U5(t0.x, t0.z, t0.y, t0.w, 0.0);
+  let goff = G[gid];
+  let h = P.h;
+
+  // unavg_push_all's stage bookkeeping. gamma is untouched: B does no work.
+  let k1 = uode(y0, FQ[P.fq_base], goff);
+  let k2 = uode(u5axpy(y0, 0.5 * h, k1), FQ[P.fq_base + 1u], goff);
+  let k3 = uode(u5axpy(y0, 0.5 * h, k2), FQ[P.fq_base + 2u], goff);
+  let k4 = uode(u5axpy(y0, h, k3), FQ[P.fq_base + 3u], goff);
+
+  let f = h / 6.0;
+  T[gid] = vec4f(y0.x + f * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x),
+                 y0.ux + f * (k1.ux + 2.0 * k2.ux + 2.0 * k3.ux + k4.ux),
+                 y0.y + f * (k1.y + 2.0 * k2.y + 2.0 * k3.y + k4.y),
+                 y0.uy + f * (k1.uy + 2.0 * k2.uy + 2.0 * k3.uy + k4.uy));
+
+  // The lag's increment, rounded once into ticks and added exactly.
+  let dtau = f * (k1.tau + 2.0 * k2.tau + 2.0 * k3.tau + k4.tau);
+  let u = add64(vec2u(U[2u * gid], U[2u * gid + 1u]), f2i64((dtau * P.ks) * TICKS_PER_RAD));
+  U[2u * gid] = u.x;
+  U[2u * gid + 1u] = u.y;
+}
+)WGSL";
+
+// The radiation kick and the source deposit at the substep midpoint, one kernel because
+// the two are exact energy duals only while they share operands.
+const char *kUKick = R"WGSL(
+@group(0) @binding(0) var<storage, read_write> S: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> G: array<f32>;
+@group(0) @binding(2) var<storage, read> T: array<vec4f>;   // x, ux, y, uy
+@group(0) @binding(3) var<storage, read> W: array<f32>;
+@group(0) @binding(4) var<storage, read> U: array<u32>;
+@group(0) @binding(5) var<storage, read> E: array<vec2f>;
+@group(0) @binding(6) var<storage, read> CB: array<vec2f>;
+@group(0) @binding(7) var<uniform> P: UnavgPar;
+@group(0) @binding(8) var<storage, read_write> FAULT: array<atomic<u32>>;
+
+fn acc_fixed(ci: u32, v: f32) {
+  let u = f2i64(v * P.dscale);
+  let prev = atomicAdd(&S[2u * ci], u.x);
+  let add_hi = u.y + select(0u, 1u, prev + u.x < prev);
+  if (add_hi != 0u) { atomicAdd(&S[2u * ci + 1u], add_hi); }
+}
+
+fn coarsen256(x: f32) -> f32 {
+  if (!(abs(x) > 0.0)) { return x; }
+  let sp = ldexp(1.0, frexp(x).exp - 16);
+  return round(x / sp) * sp;
+}
+
+// One cell's share of the deposit, into the plane's source and, with two planes live,
+// into the second plane's a polarization block on.
+fn put(idx: u32, w: f32, cdep: vec2f, cdep_y: vec2f, sy: u32) {
+  acc_fixed(2u * idx, w * cdep.x);
+  acc_fixed(2u * idx + 1u, w * cdep.y);
+  if (P.npol == 2u) {
+    acc_fixed(2u * (idx + sy), w * cdep_y.x);
+    acc_fixed(2u * (idx + sy) + 1u, w * cdep_y.y);
+  }
+}
+
+@compute @workgroup_size(256)
+fn unavg_kick(@builtin(global_invocation_id) id: vec3u) {
+  let gid = id.x;
+  if (gid >= P.n) { return; }
+  let is = gid / P.npart;
+  let t0 = T[gid];
+  let x = t0.x;
+  let y = t0.z;
+
+  // Off the grid is dark and deposits nothing, fel_unavg_step's on_grid branch.
+  if (!(x > -P.gridmax && x < P.gridmax && y > -P.gridmax && y < P.gridmax)) { return; }
+  var wx = (x + P.gridmax) / P.dgrid;
+  var wy = (y + P.gridmax) / P.dgrid;
+  let fx = floor(wx);
+  let fy = floor(wy);
+  wx = 1.0 + fx - wx;
+  wy = 1.0 + fy - wy;
+  let jx = i32(fx);
+  let jy = i32(fy);
+  if (jx < 0 || jy < 0 || jx + 1 >= i32(P.ngrid) || jy + 1 >= i32(P.ngrid)) { return; }
+
+  let gam = P.gam0 + G[gid];
+  let ux = t0.y;
+  let uy = t0.w;
+  let us = sqrt(gam * gam - 1.0 - ux * ux - uy * uy);
+
+  // The current the deposit carries and the kick works against: the mode's scalar fold
+  // with one live plane, the pair of real kinetic momenta with two.
+  var jhat = vec2f(ux, 0.0);
+  if (P.helical != 0u) { jhat = vec2f(ux, -uy) * (1.0 / sqrt(2.0)); }
+  if (P.npol == 2u) { jhat = vec2f(ux, uy); }
+
+  // A contribution carries |j|/u_s, and the host's scale assumes that ratio stays under
+  // u_bound. One that does not is neither converted nor accumulated, and the fault stops
+  // the run at the next readback. Written so that a value that is not a number fails it.
+  let ub = P.u_bound * us;
+  if (!(jhat.x * jhat.x + jhat.y * jhat.y <= ub * ub)) {
+    atomicOr(&FAULT[0], 1u);
+    return;
+  }
+
+  let fs = (is + P.first) % P.nslice;
+  let nn = P.ngrid * P.ngrid;
+  let cell = u32(jy) * P.ngrid + u32(jx);
+  let b = fs * nn + cell;
+  let w00 = wx * wy;
+  let w10 = (1.0 - wx) * wy;
+  let w01 = wx * (1.0 - wy);
+  let w11 = (1.0 - wx) * (1.0 - wy);
+  let ehat = E[b] * w00 + E[b + 1u] * w10 + E[b + P.ngrid] * w01 + E[b + P.ngrid + 1u] * w11;
+
+  // The second plane sits one polarization block further on and is gathered with the
+  // same four weights.
+  let sy = P.pstride * nn;
+  var ehat_y = vec2f(0.0);
+  if (P.npol == 2u) {
+    let b2 = b + sy;
+    ehat_y = E[b2] * w00 + E[b2 + 1u] * w10 + E[b2 + P.ngrid] * w01 + E[b2 + P.ngrid + 1u] * w11;
+  }
+
+  // The carrier e^{i(psi_mid - ks tau)}: the host's FP64 base rotator times the lag's own
+  // small angle.
+  var d = phase_of(U[2u * gid]);
+  if (P.mutate != 0u) { d = coarsen256(d); }
+  let cph = cmul(CB[P.cb_base + is], vec2f(cos(d), -sin(d)));
+
+  // W = -i Ehat e^{i Psi};  dgamma = -dsub Re[W conj(j)] / (u_s m_e). With two planes the
+  // work is the sum over components.
+  var esum = ehat;
+  var jw = jhat;
+  if (P.npol == 2u) {
+    esum = ehat * ux + ehat_y * uy;
+    jw = vec2f(1.0, 0.0);
+  }
+  let t = cmul(esum, cph);
+  let wph = vec2f(t.y, -t.x);
+  let dgam = -P.dsub * (wph.x * jw.x + wph.y * jw.y) / (us * P.me);
+  G[gid] = G[gid] + dgam;
+
+  // src += i e^{-i Psi} j scl_u w / u_s, each real momentum into its own source plane
+  // when two are live.
+  let cj = cmul(vec2f(cph.x, -cph.y), jw);
+  var cdep = vec2f(-cj.y, cj.x) * (P.scl_u * W[gid] / us);
+  let cdep_y = cdep * uy;
+  if (P.npol == 2u) { cdep = cdep * ux; }
+
+  put(b, w00, cdep, cdep_y, sy);
+  put(b + 1u, w10, cdep, cdep_y, sy);
+  put(b + P.ngrid, w01, cdep, cdep_y, sy);
+  put(b + P.ngrid + 1u, w11, cdep, cdep_y, sy);
+}
+)WGSL";
+
+// The ledger's spontaneous term, 4 sum|src|^2 over one plane's source grid. One
+// workgroup owns one chunk of one plane and one accumulator slot, reduces its chunk in
+// workgroup memory over a fixed pairing and adds the sum into its own slot, a
+// compensated pair, so the arithmetic runs in one order (lucifer_metal.mm's unavg_spont).
+const char *kUSpont = R"WGSL(
+struct SpontPar { nn: u32, groups: u32, sinv: f32, fac: f32 }
+@group(0) @binding(0) var<storage, read> SI: array<u32>;
+@group(0) @binding(1) var<storage, read_write> ACC: array<vec2f>;
+@group(0) @binding(2) var<uniform> P: SpontPar;
+
+var<workgroup> sh: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn unavg_spont(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let base = tg.y * P.nn;
+  var acc = 0.0;
+  for (var i = tg.x * 256u + t; i < P.nn; i += P.groups * 256u) {
+    let b = 4u * (base + i);
+    let v = vec2f(i64f(vec2u(SI[b], SI[b + 1u])), i64f(vec2u(SI[b + 2u], SI[b + 3u]))) * P.sinv;
+    acc += v.x * v.x + v.y * v.y;
+  }
+  sh[t] = acc;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (t < s) { sh[t] += sh[t + s]; }
+    workgroupBarrier();
+  }
+  if (t != 0u) { return; }
+  let slot = tg.y * P.groups + tg.x;
+  var k = ACC[slot];
+  let yv = sh[0] * P.fac - k.y;
+  let tt = k.x + yv;
+  k.y = (tt - k.x) - yv;
+  k.x = tt;
+  ACC[slot] = k;
 }
 )WGSL";
 
@@ -542,6 +861,23 @@ fn fft_rows(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t
   let p = tg.y * NG * NG + (tg.x * RF_ROWS + r) * NG;
   var a: A32;
   for (var n1 = 0u; n1 < REGS; n1++) { a[n1] = D[p + LANES * n1 + lane]; }
+  fftN(&a, r * NG, lane, FP.sgn);
+  for (var cc = 0u; cc < CHUNK; cc++) {
+    for (var j = 0u; j < LANES; j++) { D[p + outk(lane, cc, j)] = a[cc * LANES + j]; }
+  }
+}
+// The unaveraged solve's first pass: the record with the substep's source landed on it,
+// E + 2 src, each plane taking its own source plane at its own index.
+@compute @workgroup_size(ROW_T)
+fn fft_rows_add_fix(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let lane = t % LANES;
+  let r = t / LANES;
+  let p = tg.y * NG * NG + (tg.x * RF_ROWS + r) * NG;
+  var a: A32;
+  for (var n1 = 0u; n1 < REGS; n1++) {
+    let q = p + LANES * n1 + lane;
+    a[n1] = D[q] + 2.0 * dec_fixed(q);
+  }
   fftN(&a, r * NG, lane, FP.sgn);
   for (var cc = 0u; cc < CHUNK; cc++) {
     for (var j = 0u; j < LANES; j++) { D[p + outk(lane, cc, j)] = a[cc * LANES + j]; }
@@ -686,6 +1022,17 @@ struct FftPar {
     float pol[4];
 };
 struct WrapPar { uint32_t lo, hi, n, pad; };
+struct UnavgPar {
+    float h, dsub, ks, ku, aw, cos_t, sin_t, ax, ay, kxb, kyb, kick_bx, kick_by;
+    float gam0, beta0, g0inv2, me, gridmax, dgrid, scl_u, dscale, u_bound;
+    uint32_t ngrid, npart, nslice, first, helical, mutate, npol, field_general, pstride, n, fq_base, cb_base;
+};
+struct SpontPar { uint32_t nn, groups; float sinv, fac; };
+
+// The spontaneous reduction's shape, mirroring the 256 threads of unavg_spont. One
+// workgroup owns one accumulator slot, so the count is part of the layout.
+const int kSpontGroups = 64;
+const int kMaxSub = 4096;
 
 // ---------------- the device ----------------
 
@@ -816,13 +1163,17 @@ struct Impl {
     size_t nplanes () const { return (size_t) nfield * npol * nslice; }
     size_t nsrc () const { return (size_t) nfield * nslice; }
 
-    WGPUBuffer bX {}, bPX {}, bY {}, bPY {}, bG {}, bU {}, bW {};
+    WGPUBuffer bT {}, bG {}, bU {}, bW {};   // bT is (x, px, y, py) a particle
     WGPUBuffer bField {}, bSrc {}, bSrcI {}, bExpK {}, bSig {}, bTw {}, bBase {}, bBaseDep {};
     WGPUBuffer bProbe {}, bPh {}, bFault {}, bStage {};
     WGPUBuffer uTrk[2] {}, uPush {}, uDep {}, uSet {}, uFwd {}, uInv {}, uSrcFwd {}, uSrcInv {}, uWrap {};
+    // The unaveraged mode's own: the record step's baseline energies, the per-substep
+    // stage factors and carrier rotators, the ledger's partials and the uniforms.
+    WGPUBuffer bG0 {}, bFQ {}, bCB {}, bSpont {}, uUnavg[2] {}, uSpont {};
+    int nsub {0};
 
     // The host's copy of what a transfer touches (the header comment's second point).
-    std::vector<float> hX, hPX, hY, hPY, hG, hW, hField, hExpK, hSig, hBase, hBaseDep;
+    std::vector<float> hT, hG, hG0, hW, hField, hExpK, hSig, hBase, hBaseDep;
     std::vector<int64_t> hU;
     std::vector<uint8_t> dirtySlice, dirtyPlane;
     bool dirtyExpK {false}, dirtySig {false}, dirtyBase {false};
@@ -835,6 +1186,7 @@ struct Impl {
     Kernel kRowField, kColField, kRowMulField, kColAdd, kColAddFix;
     Kernel kRowFixSrc, kColSrc, kRowMulSrc, kColSrcInv;
     Kernel kWShift, kWPhase;
+    Kernel kUPush[2], kUKick, kUSpont, kRowAddFix, kColFieldInv;
     std::vector<WGPUComputePipeline> pipelines;
 
     int64_t bytes {0};
@@ -902,25 +1254,35 @@ struct Impl {
     void allocParticles ()
     {
         np = (size_t) nslice * npart;
-        bX = storage(np * 4);  bPX = storage(np * 4);
-        bY = storage(np * 4);  bPY = storage(np * 4);
+        bT = storage(np * 16);
         bG = storage(np * 4);  bU = storage(np * 8);  bW = storage(np * 4);
-        hX.assign(np, 0.0f);  hPX.assign(np, 0.0f);  hY.assign(np, 0.0f);  hPY.assign(np, 0.0f);
-        hG.assign(np, 0.0f);  hW.assign(np, 0.0f);  hU.assign(np, 0);
+        bG0 = storage(np * 4);
+        hT.assign(np * 4, 0.0f);
+        hG.assign(np, 0.0f);  hG0.assign(np, 0.0f);  hW.assign(np, 0.0f);  hU.assign(np, 0);
         dirtySlice.assign((size_t) nslice, 0);
         // One buffer the whole readback lands in: the particles, the field, the fault.
-        const size_t stage = np * (6 * 4 + 8) + nplanes() * nn * 8 + 4;
+        const size_t stage = np * (7 * 4 + 8) + nplanes() * nn * 8 + 4;
         bStage = alloc(stage, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
 
     void bindParticles ()
     {
-        kTrk0 = bind(kTrk0.pipeline, {{0, bX}, {1, bPX}, {2, bY}, {3, bPY}, {4, bG}, {5, uTrk[0]}});
-        kTrk1 = bind(kTrk1.pipeline, {{0, bX}, {1, bPX}, {2, bY}, {3, bPY}, {4, bG}, {5, uTrk[1]}});
-        kPush = bind(kPush.pipeline, {{0, bG}, {1, bU}, {2, bX}, {3, bY}, {4, bPX}, {5, bPY},
-                                      {6, bField}, {7, bBase}, {8, uPush}, {9, uSet}});
-        kDep = bind(kDep.pipeline, {{0, bSrcI}, {1, bX}, {2, bY}, {3, bG}, {4, bU}, {5, bW},
-                                    {6, bBaseDep}, {7, uDep}, {8, bFault}, {9, uSet}});
+        kTrk0 = bind(kTrk0.pipeline, {{0, bT}, {1, bG}, {2, uTrk[0]}});
+        kTrk1 = bind(kTrk1.pipeline, {{0, bT}, {1, bG}, {2, uTrk[1]}});
+        kPush = bind(kPush.pipeline, {{0, bG}, {1, bU}, {2, bT}, {3, bField}, {4, bBase}, {5, uPush}, {6, uSet}});
+        kDep = bind(kDep.pipeline, {{0, bSrcI}, {1, bT}, {2, bG}, {3, bU}, {4, bW}, {5, bBaseDep},
+                                    {6, uDep}, {7, bFault}, {8, uSet}});
+        bindUnavg();
+    }
+
+    // The unaveraged kernels, bound once the record step's buffers exist (luc_dev_unavg_begin).
+    void bindUnavg ()
+    {
+        if (bFQ == nullptr) return;
+        for (int half = 0; half < 2; half++)
+            kUPush[half] = bind(kUPush[half].pipeline, {{0, bT}, {1, bU}, {2, bG}, {3, bFQ}, {4, uUnavg[half]}});
+        kUKick = bind(kUKick.pipeline, {{0, bSrcI}, {1, bG}, {2, bT}, {3, bW}, {4, bU}, {5, bField},
+                                        {6, bCB}, {7, uUnavg[0]}, {8, bFault}});
     }
 
     // The regions the host wrote since the last flush go to the device, in queue order
@@ -932,10 +1294,7 @@ struct Impl {
             if (!dirtySlice[is]) continue;
             dirtySlice[is] = 0;
             const size_t o = (size_t) is * npart, nb = (size_t) npart * 4;
-            wgpuQueueWriteBuffer(q, bX, o * 4, &hX[o], nb);
-            wgpuQueueWriteBuffer(q, bPX, o * 4, &hPX[o], nb);
-            wgpuQueueWriteBuffer(q, bY, o * 4, &hY[o], nb);
-            wgpuQueueWriteBuffer(q, bPY, o * 4, &hPY[o], nb);
+            wgpuQueueWriteBuffer(q, bT, o * 16, &hT[o * 4], nb * 4);
             wgpuQueueWriteBuffer(q, bG, o * 4, &hG[o], nb);
             wgpuQueueWriteBuffer(q, bW, o * 4, &hW[o], nb);
             wgpuQueueWriteBuffer(q, bU, o * 8, &hU[o], (size_t) npart * 8);
@@ -1011,9 +1370,8 @@ struct Impl {
     {
         if (!stale) { waitDone();  return; }
         flush();
-        read(bStage, {{bX, 0, np * 4, hX.data()}, {bPX, 0, np * 4, hPX.data()},
-                      {bY, 0, np * 4, hY.data()}, {bPY, 0, np * 4, hPY.data()},
-                      {bG, 0, np * 4, hG.data()}, {bU, 0, np * 8, hU.data()},
+        read(bStage, {{bT, 0, np * 16, hT.data()}, {bG, 0, np * 4, hG.data()},
+                      {bG0, 0, np * 4, hG0.data()}, {bU, 0, np * 8, hU.data()},
                       {bField, 0, nplanes() * nn * 8, hField.data()},
                       {bFault, 0, 4, &hFault}});
         stale = false;
@@ -1025,9 +1383,8 @@ struct Impl {
     {
         flush();
         const size_t o = (size_t) is * npart, nb = (size_t) npart * 4;
-        read(bStage, {{bX, o * 4, nb, &hX[o]}, {bPX, o * 4, nb, &hPX[o]},
-                      {bY, o * 4, nb, &hY[o]}, {bPY, o * 4, nb, &hPY[o]},
-                      {bG, o * 4, nb, &hG[o]}, {bU, o * 8, nb * 2, &hU[o]}});
+        read(bStage, {{bT, o * 16, nb * 4, &hT[o * 4]}, {bG, o * 4, nb, &hG[o]},
+                      {bG0, o * 4, nb, &hG0[o]}, {bU, o * 8, nb * 2, &hU[o]}});
     }
     void readPlane (size_t ip)
     {
@@ -1048,14 +1405,15 @@ struct Impl {
 
     void releaseParticles ()
     {
-        for (WGPUBuffer b : {bX, bPX, bY, bPY, bG, bU, bW, bStage}) if (b != nullptr) wgpuBufferRelease(b);
+        for (WGPUBuffer b : {bT, bG, bU, bW, bG0, bStage}) if (b != nullptr) wgpuBufferRelease(b);
     }
 
     ~Impl ()
     {
         releaseParticles();
         for (WGPUBuffer b : {bField, bSrc, bSrcI, bExpK, bSig, bTw, bBase, bBaseDep, bProbe, bPh, bFault,
-                             uTrk[0], uTrk[1], uPush, uDep, uSet, uFwd, uInv, uSrcFwd, uSrcInv, uWrap})
+                             uTrk[0], uTrk[1], uPush, uDep, uSet, uFwd, uInv, uSrcFwd, uSrcInv, uWrap,
+                             bFQ, bCB, bSpont, uUnavg[0], uUnavg[1], uSpont})
             if (b != nullptr) wgpuBufferRelease(b);
         for (WGPUComputePipeline p : pipelines) wgpuComputePipelineRelease(p);
     }
@@ -1096,8 +1454,8 @@ int refuse (char *reason, int reason_len, const std::string &why)
     return 1;
 }
 
-const char *kCovers = "the WebGPU backend carries the averaged step under the slices propagator, one "
-                      "plane a slice";
+const char *kCovers = "the WebGPU backend carries the averaged step and the unaveraged mode under the "
+                      "slices propagator, one plane a slice";
 
 void dispatch (WGPUComputePassEncoder pass, const Kernel &k, uint32_t nx, uint32_t ny = 1)
 {
@@ -1186,7 +1544,9 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
 
     p->bField = p->storage(p->nplanes() * nn * 8);
     p->bSrc = p->storage(p->nsrc() * nn * 8);
-    p->bSrcI = p->storage(p->nsrc() * nn * 16);
+    // One source plane per field plane: the averaged deposit fills a member's own and
+    // projects it, the unaveraged fills each plane's.
+    p->bSrcI = p->storage(p->nplanes() * nn * 16);
     p->bExpK = p->storage((size_t) nfield * nn * 8);
     p->bSig = p->storage((size_t) nfield * nn * 8);
     p->bTw = p->storage((size_t) ngrid * 8);
@@ -1205,6 +1565,8 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->uSrcFwd = p->uniform(sizeof(FftPar));
     p->uSrcInv = p->uniform(sizeof(FftPar));
     p->uWrap = p->uniform(sizeof(WrapPar));
+    for (int i = 0; i < 2; i++) p->uUnavg[i] = p->uniform(sizeof(UnavgPar));
+    p->uSpont = p->uniform(sizeof(SpontPar));
     p->hField.assign(p->nplanes() * nn * 2, 0.0f);
     p->hExpK.assign((size_t) nfield * nn * 2, 0.0f);
     p->hSig.assign((size_t) nfield * nn * 2, 0.0f);
@@ -1253,6 +1615,12 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     WGPUComputePipeline cols = p->pipeline(fft, "fft_cols");
     WGPUComputePipeline colsAdd = p->pipeline(fft, "fft_cols_add");
     WGPUComputePipeline colsAddFix = p->pipeline(fft, "fft_cols_add_fix");
+    WGPUComputePipeline rowsAddFix = p->pipeline(fft, "fft_rows_add_fix");
+    WGPUComputePipeline upush = p->pipeline(common + kUnavgPar + kUPush, "unavg_push");
+    p->kUPush[0].pipeline = upush;
+    p->kUPush[1].pipeline = upush;
+    p->kUKick.pipeline = p->pipeline(common + kUnavgPar + kUKick, "unavg_kick");
+    p->kUSpont.pipeline = p->pipeline(common + kUSpont, "unavg_spont");
     WGPUComputePipeline wshift = p->pipeline(common + kWrap, "wrap_shift");
     WGPUComputePipeline wphase = p->pipeline(common + kWrap, "wrap_phase");
 
@@ -1269,6 +1637,8 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->bindParticles();
     p->kRowField = p->bind(rows, {{0, p->bField}, {1, p->bTw}, {2, p->uFwd}});
     p->kColField = p->bind(cols, {{0, p->bField}, {1, p->bTw}, {2, p->uFwd}});
+    p->kColFieldInv = p->bind(cols, {{0, p->bField}, {1, p->bTw}, {2, p->uInv}});
+    p->kRowAddFix = p->bind(rowsAddFix, {{0, p->bField}, {1, p->bTw}, {2, p->uFwd}, {3, p->bSrcI}});
     p->kRowMulField = p->bind(rowsMul, {{0, p->bField}, {1, p->bTw}, {2, p->uInv}, {4, p->bExpK}});
     p->kColAdd = p->bind(colsAdd, {{0, p->bField}, {1, p->bTw}, {2, p->uInv}, {5, p->bSrc}});
     p->kColAddFix = p->bind(colsAddFix, {{0, p->bField}, {1, p->bTw}, {2, p->uInv}, {3, p->bSrcI}});
@@ -1315,10 +1685,10 @@ void luc_dev_upload_slice (int is, int n, const float *x, const float *px,
 {
     Impl *p = gImpl;
     const size_t o = (size_t) is * p->npart, nb = (size_t) n * 4;
-    memcpy(&p->hX[o], x, nb);
-    memcpy(&p->hPX[o], px, nb);
-    memcpy(&p->hY[o], y, nb);
-    memcpy(&p->hPY[o], py, nb);
+    float *t = &p->hT[o * 4];
+    for (int i = 0; i < n; i++) {
+        t[4*i] = x[i];  t[4*i + 1] = px[i];  t[4*i + 2] = y[i];  t[4*i + 3] = py[i];
+    }
     memcpy(&p->hG[o], goff, nb);
     memcpy(&p->hU[o], uphase, (size_t) n * 8);
     memcpy(&p->hW[o], w, nb);
@@ -1331,10 +1701,10 @@ void luc_dev_download_slice (int is, int n, float *x, float *px, float *y,
     Impl *p = gImpl;
     if (p->stale) p->readSlice(is);
     const size_t o = (size_t) is * p->npart, nb = (size_t) n * 4;
-    memcpy(x, &p->hX[o], nb);
-    memcpy(px, &p->hPX[o], nb);
-    memcpy(y, &p->hY[o], nb);
-    memcpy(py, &p->hPY[o], nb);
+    const float *t = &p->hT[o * 4];
+    for (int i = 0; i < n; i++) {
+        x[i] = t[4*i];  px[i] = t[4*i + 1];  y[i] = t[4*i + 2];  py[i] = t[4*i + 3];
+    }
     memcpy(goff, &p->hG[o], nb);
     memcpy(uphase, &p->hU[o], (size_t) n * 8);
 }
@@ -1550,6 +1920,8 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     dispatch(pass, p->kTrk1, groups);
     dispatch(pass, p->kPush, groups);
     dispatch(pass, p->kTrk0, groups);
+    // The averaged deposit fills the first nfield*nslice source planes, so those are
+    // the ones cleared. The shader stops at the buffer's end.
     dispatch(pass, p->kZero, (uint32_t) (((size_t) srcPlanes * nn + 255) / 256));
     dispatch(pass, p->kDep, groups);
     if (par->source_filter) {
@@ -1574,6 +1946,170 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     p->submitted();
     p->stale = true;
     return 0;
+}
+
+// ---------------- the unaveraged mode ----------------
+
+int luc_dev_unavg_begin (int nsub, char *reason, int reason_len)
+{
+    Impl *p = gImpl;
+    if (p == nullptr) return refuse(reason, reason_len, "device not initialized");
+    if (nsub < 1 || nsub > kMaxSub) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "the record step holds %d substeps; the device carries 1 to %d",
+                 nsub, kMaxSub);
+        return refuse(reason, reason_len, msg);
+    }
+    const size_t nacc = p->nplanes() * kSpontGroups * 8;
+    if (p->bSpont == nullptr) {
+        p->bSpont = p->storage(nacc);
+        p->kUSpont = p->bind(p->kUSpont.pipeline, {{0, p->bSrcI}, {1, p->bSpont}, {2, p->uSpont}});
+    }
+    if (nsub > p->nsub) {
+        p->waitDone();
+        if (p->bFQ != nullptr) wgpuBufferRelease(p->bFQ);
+        if (p->bCB != nullptr) wgpuBufferRelease(p->bCB);
+        p->bFQ = p->storage((size_t) nsub * 8 * 16);
+        p->bCB = p->storage((size_t) nsub * p->nslice * 8);
+        p->nsub = nsub;
+        p->bindUnavg();
+    }
+    const std::vector<float> zero(nacc / 4, 0.0f);
+    wgpuQueueWriteBuffer(gGpu.queue, p->bSpont, 0, zero.data(), nacc);
+    return 0;
+}
+
+int luc_dev_unavg_step (const luc_dev_unavg_par *par, const float *fq, const float *cbase,
+                        char *reason, int reason_len)
+{
+    Impl *p = gImpl;
+    if (p == nullptr) return refuse(reason, reason_len, "device not initialized");
+    if (par->nsub < 1 || par->nsub > p->nsub) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "the record step holds %d substeps and the buffers carry %d",
+                 par->nsub, p->nsub);
+        return refuse(reason, reason_len, msg);
+    }
+    if (!gGpu.error.empty()) return refuse(reason, reason_len, "WebGPU error: " + gGpu.error);
+
+    const uint32_t n = (uint32_t) p->np;
+    const size_t nn = p->nn;
+    const float dscale = (float) par->dep_scale;
+    p->srcScale = par->dep_scale;
+
+    UnavgPar P;
+    P.h = (float) (0.5 * par->dsub);
+    P.dsub = (float) par->dsub;
+    P.ks = (float) par->ks;
+    P.ku = (float) par->ku;
+    P.aw = (float) par->aw;
+    P.cos_t = (float) par->cos_t;
+    P.sin_t = (float) par->sin_t;
+    P.ax = (float) par->ax;
+    P.ay = (float) par->ay;
+    P.kxb = (float) par->kxb;
+    P.kyb = (float) par->kyb;
+    P.kick_bx = (float) par->kick_bx;
+    P.kick_by = (float) par->kick_by;
+    P.gam0 = (float) par->gam0;
+    P.beta0 = (float) par->beta0;
+    P.g0inv2 = (float) par->g0inv2;
+    P.me = (float) par->m_electron;
+    P.gridmax = (float) par->gridmax;
+    P.dgrid = (float) par->dgrid;
+    P.scl_u = (float) par->scl_u;
+    P.dscale = dscale;
+    P.u_bound = (float) par->dep_u_bound;
+    P.ngrid = (uint32_t) p->ngrid;
+    P.npart = (uint32_t) p->npart;
+    P.nslice = (uint32_t) p->nslice;
+    P.first = (uint32_t) par->first;
+    P.helical = (uint32_t) par->helical;
+    P.mutate = (uint32_t) par->mutate;
+    P.npol = (uint32_t) p->npol;
+    P.field_general = (uint32_t) par->field_general;
+    P.pstride = (uint32_t) p->nslice;
+    P.n = n;
+
+    // The propagator pass maps a plane to its member by the planes a member carries. The
+    // first pass needs no map: each plane takes its own source plane at its own index.
+    FftPar fwd = {1.0f, 1.0f, 1.0f / dscale, 0.0f, (uint32_t) (p->npol * p->nslice), (uint32_t) p->npol,
+                  (uint32_t) p->nslice, 0, {1.0f, 0.0f, 1.0f, 0.0f}};
+    FftPar inv = fwd;
+    inv.sgn = -1.0f;
+    inv.scale = 1.0f / (float) nn;
+    const SpontPar sp = {(uint32_t) nn, (uint32_t) kSpontGroups, 1.0f / dscale, (float) par->spont_fac};
+
+    p->flush();
+    WGPUQueue q = gGpu.queue;
+    wgpuQueueWriteBuffer(q, p->bFQ, 0, fq, (size_t) par->nsub * 8 * 16);
+    wgpuQueueWriteBuffer(q, p->bCB, 0, cbase, (size_t) par->nsub * p->nslice * 8);
+    wgpuQueueWriteBuffer(q, p->uFwd, 0, &fwd, sizeof(fwd));
+    wgpuQueueWriteBuffer(q, p->uInv, 0, &inv, sizeof(inv));
+    wgpuQueueWriteBuffer(q, p->uSpont, 0, &sp, sizeof(sp));
+
+    const uint32_t groups = (n + 255u) / 256u;
+    const uint32_t planes = (uint32_t) p->nplanes();
+    const uint32_t rowG = (uint32_t) (p->ngrid / p->rowsPerTG);
+    const uint32_t colG = (uint32_t) (p->ngrid / p->colsPerTG);
+
+    // One submission a substep: the two half pushes and the kick read this substep's
+    // stage factors and rotators through an index in their uniform, and a uniform's
+    // write lands in queue order between the submissions around it.
+    for (int j = 0; j < par->nsub; j++) {
+        P.cb_base = (uint32_t) ((size_t) j * p->nslice);
+        for (int half = 0; half < 2; half++) {
+            P.fq_base = (uint32_t) (j * 8 + half * 4);
+            wgpuQueueWriteBuffer(q, p->uUnavg[half], 0, &P, sizeof(P));
+        }
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gGpu.device, nullptr);
+        // The record step's energy baseline: gamma changes only in the kick, so the
+        // step's beam-energy change is a difference of two gammas the host forms.
+        if (j == 0) wgpuCommandEncoderCopyBufferToBuffer(enc, p->bG, 0, p->bG0, 0, p->np * 4);
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
+        dispatch(pass, p->kZero, (uint32_t) (((size_t) planes * nn + 255) / 256));
+        dispatch(pass, p->kUPush[0], groups);
+        dispatch(pass, p->kUKick, groups);
+        dispatch(pass, p->kUPush[1], groups);
+        dispatch(pass, p->kUSpont, (uint32_t) kSpontGroups, planes);
+        // The slice's own source add and diffract:
+        // field = IFFT(FFT(field + 2 src) exp(K2 dsub)) / N^2.
+        dispatch(pass, p->kRowAddFix, rowG, planes);
+        dispatch(pass, p->kColField, colG, planes);
+        dispatch(pass, p->kRowMulField, rowG, planes);
+        dispatch(pass, p->kColFieldInv, colG, planes);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(q, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+        wgpuCommandEncoderRelease(enc);
+        p->submitted();
+    }
+    p->stale = true;
+    return 0;
+}
+
+void luc_dev_download_g0 (int is, int n, float *g0)
+{
+    Impl *p = gImpl;
+    if (p == nullptr) return;
+    if (p->stale) p->readSlice(is);
+    memcpy(g0, &p->hG0[(size_t) is * p->npart], (size_t) n * 4);
+}
+
+double luc_dev_unavg_spont (void)
+{
+    Impl *p = gImpl;
+    if (p == nullptr || p->bSpont == nullptr) return 0;
+    // FP64 over the partials in index order: every partial was written by one workgroup
+    // and by no other.
+    const size_t nslot = p->nplanes() * kSpontGroups;
+    std::vector<float> a(nslot * 2);
+    p->readOne(p->bSpont, 0, nslot * 8, a.data());
+    double tot = 0;
+    for (size_t i = 0; i < nslot; i++) tot += (double) a[2*i];
+    return tot;
 }
 
 void luc_dev_sync (void)
@@ -1633,29 +2169,16 @@ int luc_dev_tau_lines (void) { return 1; }
 
 void luc_dev_set_tau_kernel (int im, const float *ax) { (void) im;  (void) ax; }
 void luc_dev_download_bank (int im, int ip, int slot, float *e) { (void) im;  (void) ip;  (void) slot;  (void) e; }
-void luc_dev_download_g0 (int is, int n, float *g0) { (void) is;  (void) n;  (void) g0; }
 void luc_dev_field_energy (int which, double *u_window, double *u_pad)
 {
     (void) which;
     *u_window = 0;
     *u_pad = 0;
 }
-double luc_dev_unavg_spont (void) { return 0; }
 
 int luc_dev_tau_slip (const luc_dev_slip_par *sp, char *reason, int reason_len)
 {
     (void) sp;
-    return refuse(reason, reason_len, kCovers);
-}
-int luc_dev_unavg_begin (int nsub, char *reason, int reason_len)
-{
-    (void) nsub;
-    return refuse(reason, reason_len, kCovers);
-}
-int luc_dev_unavg_step (const luc_dev_unavg_par *par, const float *fq, const float *cbase,
-                        char *reason, int reason_len)
-{
-    (void) par;  (void) fq;  (void) cbase;
     return refuse(reason, reason_len, kCovers);
 }
 int luc_dev_unavg_remainder (int first, char *reason, int reason_len)

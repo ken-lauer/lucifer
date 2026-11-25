@@ -101,9 +101,8 @@ endif ()
 
 # The WebGPU backend (src/device/lucifer_webgpu.cpp) takes Metal's place when
 # LUCIFER_DAWN_ROOT names a Dawn release (github.com/google/dawn/releases), whose
-# webgpu.h it is written against. It carries the averaged step under the slices
-# propagator and not yet the rest of what Metal does (wasm/README.md), so it is never
-# chosen unasked. An input file asks for it as
+# webgpu.h it is written against. It does not yet carry the spectral propagator, which
+# Metal does (wasm/README.md), so it is never chosen unasked. An input file asks for it as
 # run.device = "webgpu".
 
 set (LUCIFER_DAWN_ROOT "" CACHE PATH "A Dawn release, to build the WebGPU device backend in place of Metal")

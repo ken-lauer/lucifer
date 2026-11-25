@@ -19,7 +19,7 @@ from typing import Self
 
 from gen_ninja import ROOT, WASM, lucifer_version
 
-DEFAULT_EXAMPLES = ["steady_state", "frames", "chicane", "harmonics"]
+DEFAULT_EXAMPLES = ["steady_state", "frames", "chicane", "harmonics", "unaveraged"]
 TEXT_SUFFIXES = {".toml", ".bmad"}
 
 
