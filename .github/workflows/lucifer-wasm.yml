@@ -1,0 +1,98 @@
+name: Lucifer web page (WebAssembly)
+
+# Builds Lucifer for WebAssembly (wasm/README.md) and publishes the web page to the gh-pages
+# branch. The compiler, the libraries and Bmad come as one archive, the SDK that the
+# wasm-pages workflow of a Bmad fork uploads to its release wasm-sdk: building them here
+# would take hours. The repository variable BMAD_WASM_SDK_REPO names another fork to take
+# it from.
+#
+# The WebGPU module is built and not run: a hosted runner has no GPU.
+
+on:
+  push:
+    branches:
+      - wasm
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lucifer-wasm
+  cancel-in-progress: false
+
+env:
+  EMSCRIPTEN_VERSION: 7.0.1
+  SDK_REPO: ${{ vars.BMAD_WASM_SDK_REPO || 'ken-lauer/bmad-ecosystem' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The whole history, since the version is git describe's.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build zstd
+
+      - name: Install Emscripten
+        run: |
+          git clone --depth=1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
+          "$HOME/emsdk/emsdk" install "$EMSCRIPTEN_VERSION"
+          "$HOME/emsdk/emsdk" activate "$EMSCRIPTEN_VERSION"
+          source "$HOME/emsdk/emsdk_env.sh"
+          echo "$HOME/emsdk" >> "$GITHUB_PATH"
+          echo "$HOME/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+          echo "$(dirname "$EMSDK_NODE")" >> "$GITHUB_PATH"
+          echo "EMSDK=$EMSDK" >> "$GITHUB_ENV"
+
+      # The SDK must be of the Bmad release this tree declares, as a native build's Bmad must.
+      - name: Fetch the Bmad SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download wasm-sdk --repo "$SDK_REPO" --pattern 'bmad-wasm-sdk-linux-x86_64.tar.zst' --dir "$RUNNER_TEMP"
+          tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/bmad-wasm-sdk-linux-x86_64.tar.zst"
+          sdk="$RUNNER_TEMP/bmad-wasm-sdk"
+          cat "$sdk/SDK_INFO"
+          have="$(sed -n 's/^bmad_release=//p' "$sdk/SDK_INFO")"
+          want="$(cat BMAD_RELEASE)"
+          if [ "$have" != "$want" ]; then
+            echo "::error::the SDK is of Bmad $have and this tree needs $want"
+            exit 1
+          fi
+          echo "LUCIFER_WASM_TC=$sdk/toolchain" >> "$GITHUB_ENV"
+          echo "BMAD_WASM_BUILD=$sdk/bmad" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          LUCIFER_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          wasm/build.sh
+          python3 wasm/build_web.py
+          ls -l wasm/build/web
+
+      - name: Test
+        run: |
+          for example in steady_state frames chicane harmonics unaveraged; do
+            node wasm/test/run_example.mjs "$example"
+          done
+
+      - name: Publish to gh-pages
+        run: |
+          site=wasm/build/web
+          touch "$site/.nojekyll"
+          git -C "$site" init -q -b gh-pages
+          git -C "$site" config user.name "github-actions[bot]"
+          git -C "$site" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$site" add -A
+          git -C "$site" commit -q -m "Lucifer web page built from ${GITHUB_SHA::9}"
+          git -C "$site" push --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" gh-pages

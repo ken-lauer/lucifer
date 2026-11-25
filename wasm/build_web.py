@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Self
@@ -78,8 +80,15 @@ def main() -> None:
     ]:
         shutil.copy(source, web / source.name)
 
+    # The page names the source it was built from, as a link when the build says where
+    # the repository is (LUCIFER_REPO_URL).
+    commit = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    repo_url = os.environ.get("LUCIFER_REPO_URL", "")
     manifest = {
         "version": lucifer_version(),
+        "source": f"{repo_url}/tree/{commit}" if repo_url and commit else "",
         "examples": {
             name: asdict(Example.from_directory(ROOT / "examples" / name))
             for name in args.examples

@@ -198,6 +198,10 @@ new ResizeObserver(() => (dirty = true)).observe(document.body);
 const manifest = await (await fetch("examples.json")).json();
 examples = manifest.examples;
 $("version").textContent = manifest.version;
+if (manifest.source) {
+  $("source").href = manifest.source;
+  $("source").hidden = false;
+}
 for (const [name, example] of Object.entries(examples)) {
   exampleSelect.append(new Option(`${name}: ${example.title}`, name));
 }

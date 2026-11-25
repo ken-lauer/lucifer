@@ -1,8 +1,13 @@
 # Lucifer as WebAssembly
 
 Lucifer and Bmad compiled to WebAssembly, with a web page that runs an input file in the
-browser, and a WebGPU implementation of the device seam. Experimental, and
-local only: nothing here is built or published by CI.
+browser, and a WebGPU implementation of the device seam. Experimental.
+
+`.github/workflows/lucifer-wasm.yml` builds the page on a push to the branch `wasm` and
+publishes it to the branch `gh-pages`, which a fork serves as its Pages site. It takes
+the compiler, the libraries and Bmad from the SDK a Bmad fork's `wasm-pages` workflow
+uploads to its release `wasm-sdk`, runs five examples under node, and builds the WebGPU
+module without running it, a hosted runner having no GPU.
 
 ## Build
 
