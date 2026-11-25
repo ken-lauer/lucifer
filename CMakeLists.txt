@@ -99,6 +99,19 @@ if (APPLE)
   endif ()
 endif ()
 
+# The WebGPU backend (src/device/lucifer_webgpu.cpp) takes Metal's place when
+# LUCIFER_DAWN_ROOT names a Dawn release (github.com/google/dawn/releases), whose
+# webgpu.h it is written against. It is a spike that carries the averaged step alone
+# (wasm/README.md), so it is never chosen unasked. An input file asks for it as it asks
+# for Metal, run.device = "metal", the one device name the input schema has.
+
+set (LUCIFER_DAWN_ROOT "" CACHE PATH "A Dawn release, to build the WebGPU device backend in place of Metal")
+if (LUCIFER_DAWN_ROOT)
+  enable_language (CXX)
+  find_package (Dawn REQUIRED CONFIG PATHS "${LUCIFER_DAWN_ROOT}" NO_DEFAULT_PATH)
+  set (LUCIFER_DEVICE_BACKEND webgpu)
+endif ()
+
 # The version (cmake/LuciferVersion.cmake): LUCIFER_VERSION when given, else git describe,
 # else the release archive's .git_archival.txt, else 0.0.0-unknown. It is written into
 # fel_version_mod.f90 in the build directory, here and again at every build by the target
@@ -160,6 +173,11 @@ if (LUCIFER_DEVICE_BACKEND STREQUAL metal)
   set_source_files_properties (src/device/lucifer_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries (lucifer_lib PUBLIC ${METAL_LIBRARY} ${FOUNDATION_LIBRARY})
   message (STATUS "Device backend: Metal")
+elseif (LUCIFER_DEVICE_BACKEND STREQUAL webgpu)
+  target_sources (lucifer_lib PRIVATE src/device/lucifer_webgpu.cpp)
+  set_target_properties (lucifer_lib PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  target_link_libraries (lucifer_lib PUBLIC dawn::webgpu_dawn)
+  message (STATUS "Device backend: WebGPU, on Dawn")
 else ()
   target_sources (lucifer_lib PRIVATE src/device/lucifer_device_stub.c)
   message (STATUS "Device backend: none, so run.device is refused")
