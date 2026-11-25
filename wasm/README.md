@@ -1,0 +1,182 @@
+# Lucifer as WebAssembly
+
+Lucifer and Bmad compiled to WebAssembly, with a web page that runs an input file in the
+browser, and a WebGPU implementation of the device seam as a spike. Experimental, and
+local only: nothing here is built or published by CI.
+
+## Build
+
+The compiler and every library below Lucifer come from a WebAssembly build of Bmad
+(branch `wasm-tao` of bmad-ecosystem, `wasm/README.md` there): the patched flang, its
+runtime, HDF5, FFTW, LAPACK, GSL and xraylib in one toolchain directory, and
+`libbmad.a`, `libforest.a` and `libsim_utils.a` with their modules in Bmad's
+`wasm/build`. The Bmad release must be the one `BMAD_RELEASE` names.
+
+Needs Emscripten (`emcc`), ninja, node and python3 on the path.
+
+```
+wasm/build.sh                  # toml-f and Lucifer -> wasm/build/lucifer*.{js,mjs,wasm}. About a minute.
+python3 wasm/build_web.py      # The page -> wasm/build/web
+(cd wasm/build/web && python3 -m http.server 8000 --bind 127.0.0.1)
+```
+
+`LUCIFER_WASM_TC` and `BMAD_WASM_BUILD` name the two Bmad directories when they are not
+at the defaults in `wasm/env.sh`.
+
+Three programs are linked:
+
+| file | what |
+|---|---|
+| `lucifer-node.js` | The command line program for node, on the host's files: `node wasm/build/lucifer-node.js lucifer.toml`. |
+| `lucifer.mjs` | An ES module for a browser worker or node, on an in-memory file system. |
+| `lucifer-gpu.mjs` | The same with the WebGPU backend in place of the stub. `callMain` returns a promise. |
+
+## How it differs from a native build
+
+- **One thread.** No `-fopenmp`, so the `!$omp` lines are comments. Results do not depend
+  on the thread count, so nothing else changes.
+- **FFT plan.** The compiled-in wisdom is for another machine, so the plan is `estimate`.
+- **No `fp32_check`.** There is no single-precision FFTW in the toolchain.
+- **The flang must carry `flang-nint-llround.patch`** (Bmad's `wasm/patches`). Without
+  it a 64-bit `nint` compiles to C's `lround`, which returns 32 bits on wasm32, and the
+  module fails validation at link time. `fel_device_mod.f90`, `fel_init_mod.f90` and
+  toml-f all have one.
+- **`err_exit` signature mismatch.** Inside Bmad, and let through by `wasm/link.sh`,
+  which fails the link on any other.
+- **Live records.** `take_stats_record` hands each stats record to
+  `Module.onLuciferRow` under `#ifdef LUCIFER_WASM` (`wasm/src/lucifer_live.c`), since
+  the page cannot read the stats file before the run ends.
+
+## Limits
+
+- wasm32: 4 GB of memory at most.
+- **Field dumps need a Bmad with the allocatable copy.** Bmad's
+  `pmd_write_complex_to_dataset_rank1`, `_rank2` and `_rank3` copied the field into an
+  automatic array, which this flang places on the stack, and the stack is 64 MB: a
+  96-slice window at grid 256 (100 MB) trapped with `memory access out of bounds` at
+  its final dump. Branch `wasm-tao` now makes the copy allocatable
+  (`bmad/hdf5/hdf5_openpmd_mod.f90`), and that run writes its 100.7 MB field file. A
+  Bmad build without that change still has the limit.
+
+## Tests
+
+```
+wasm/test/run_tests.sh --python <python with h5py>   # needs build-release/bin/lucifer
+node wasm/test/browser_check.mjs "http://127.0.0.1:8000/?example=steady_state&run" shot.png
+```
+
+`run_tests.sh` runs four examples through `lucifer.mjs` and compares every dataset of
+each stats file with a native run at `run.fft_plan=estimate`. Measured on 2026-11-25
+(Apple M2 Max, node 26, gfortran native build), as the largest difference over the
+largest magnitude of the reference:
+
+| example | wasm, 1 thread | native, 1 thread | worst dataset |
+|---|---|---|---|
+| `steady_state` | 7.5 s | 3.9 s | 1.6e-11 |
+| `frames` | 2.7 s | 1.0 s | 7.9e-13 |
+| `chicane` | 1.3 s | 0.4 s | 1.3e-5 (bunching phase) |
+| `harmonics` | 1.2 s | 0.4 s | 1.7e-8 |
+
+The chicane's level is the bunching phase after the chicane, where a rounding
+difference in path length is multiplied by the radiation wavenumber. That reading is an
+inference from its size, not something isolated.
+
+## The WebGPU spike
+
+`src/device/lucifer_webgpu.cpp` implements `lucifer_device.h` on the standard
+`webgpu.h`. One file builds two ways:
+
+- **Native, on Dawn**: `-DLUCIFER_DAWN_ROOT=<a Dawn release>` builds it in place of the
+  Metal backend. The Dawn release needs a current macOS SDK, so with conda compilers
+  also pass `-DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)` and a matching
+  `-DCMAKE_OSX_DEPLOYMENT_TARGET`.
+- **In the browser**: `lucifer-gpu.mjs`, through Emscripten's `emdawnwebgpu` port and
+  JSPI. The seam is synchronous and a WebGPU readback is not, so a wait on the device
+  suspends the whole WebAssembly stack, Fortran frames included.
+
+An input file asks for it as `run.device = "metal"`. That is the one device name the
+input schema has, and a build answers to it with the backend it carries. Adding
+`"webgpu"` as a name means regenerating the files made from the schema
+(`python/lucifer/schema.json`, `models.py`, `docs/generated/input-keys.md`), which is
+left for when the backend is adopted.
+
+It carries the averaged step with one field member, one polarization and the slices
+propagator, with or without the source filter and with slippage. It refuses, with a
+reason: harmonics, two polarizations, the spectral propagator, the chamber wake, the
+unaveraged mode and per-pass timing.
+
+### What was measured (2026-11-25, Apple M2 Max, Chrome 158)
+
+**It is the same arithmetic as Metal, except the transverse map.** With the device in
+the lockstep twin's role on `examples/steady_state` (1068 steps), worst over the run:
+
+| quantity | Metal | WebGPU on Dawn |
+|---|---|---|
+| pz | 1.92e-7 | 1.92e-7 |
+| theta | 7.16e-6 | 7.15e-6 |
+| phasor | 6.19e-7 | 3.84e-7 |
+| source | 6.08e-5 | 6.25e-5 |
+| field | 1.49e-6 | 1.59e-6 |
+| x, px, y, py | 1.6e-7 to 2.6e-7 | 3.8e-7 to 4.7e-7 |
+
+The exact-wrap assertion passes on the device. The transverse map's level is about 3 ulp
+where Metal's is 1.3. The WGSL translates to the same Metal source line for line, so the
+difference is in how Dawn compiles it, which WGSL gives no switch for. The cause was not
+isolated further.
+
+**Free running**, the exit power of `steady_state` against the CPU run: Metal -4.6e-4,
+WebGPU +2.9e-3, and worst along the line 3.0e-3 and 5.3e-3. On the two SASE windows
+below the exit power and pulse energy agree with Metal's to the four digits printed.
+
+**Speed**, the walk in seconds:
+
+| input file | CPU, 12 threads | CPU, 1 thread | Metal | WebGPU, native | wasm CPU, Chrome | WebGPU, Chrome |
+|---|---|---|---|---|---|---|
+| `examples/steady_state` (1 slice, 8192) | 4.1 | 3.9 | 1.8 | 2.1 | 6.9 | 2.5 |
+| `tests/perf/sase_24x4096.toml` | 0.90 | 4.7 | 0.28 | 0.29 | 9.6 | 0.64 |
+| `tests/perf/sase_96x8192.toml` | 3.8 | 25.6 | 0.47 | 0.56 | 47.5 | 1.6 |
+
+The last row's two Chrome columns were taken before the Bmad change under Limits, above,
+with the module linked at a 256 MB stack. The native figures are the best of three and
+the Chrome figures one run each.
+
+**What WebGPU needed from the device.** Chrome on this machine offers 32768 bytes of
+workgroup storage (the default limit is 16384, and the Metal shape of the column pass at
+grid 256 needs all 32768), 10 storage buffers a stage (the push and the deposit use 8,
+the default), and 4 GB buffers. The backend asks for the adapter's limits and takes
+fewer lines a workgroup when the storage is smaller. WebGPU is available in a worker,
+and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
+
+### What the port took
+
+- **64-bit integers.** WGSL has none. The phase accumulator and the fixed-point source
+  are pairs of 32-bit words with the carries written out, and the buffers hold the same
+  bytes as the Metal backend's.
+- **No shared memory.** A WebGPU buffer is not host memory, so the host keeps a copy of
+  the particles and the field: uploads mark a slice or a plane and are flushed before
+  the next step, a sync reads everything back, and a download with no sync before it
+  reads its own slice or plane. Without that last part the slippage's one plane a step
+  brought the whole record back, and the walk took about twice as long.
+- **JSPI through Fortran.** Tested before the backend existed: a run suspended 1105
+  times from inside `take_stats_record` and finished with the same output. It adds
+  nothing measurable to the module's size.
+
+### Verdict
+
+Go. The two criteria were a lockstep divergence in Metal's range and a browser step
+clearly faster than one WebAssembly thread at grid 256: the first holds for every
+quantity but the transverse map, which is within a factor of three, and the second
+holds by 15 to 30 times on the SASE windows.
+
+What is left for a full backend is the rest of `lucifer_metal.mm`: the field set
+(harmonics and the second polarization, which add loops and one uniform array to the
+kernels here), the chamber wake (one buffer and one line of the push), the spectral
+propagator's pass along tau and its bank, and the three unaveraged kernels with the
+ledger's reductions. None of them needs a WebGPU feature the spike did not already use.
+The pass along tau is the one with a limit to watch: its transform lives in workgroup
+storage, so a device at the default 16384 bytes carries half the planes along tau that
+Metal does.
+
+Not done: `tests/scripts/check_device.py` was not run against this backend, and no
+timing was taken with timestamp queries, so `device step` in the printout is wall time
+between a submit and its wait.

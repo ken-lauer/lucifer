@@ -1211,6 +1211,18 @@ end subroutine progress_line
 subroutine take_stats_record (with_angles)
 
 logical with_angles, serr
+#ifdef LUCIFER_WASM
+real(rp) live_pow, live_ene, live_bun
+interface
+  subroutine lucifer_live_row (irec, nrec, z, power, energy, bunching, nslice, &
+                               slice_power, slice_bunching) bind(c)
+    use, intrinsic :: iso_c_binding
+    integer(c_int), value :: irec, nrec, nslice
+    real(c_double), value :: z, power, energy, bunching
+    real(c_double) slice_power(*), slice_bunching(*)
+  end subroutine lucifer_live_row
+end interface
+#endif
 
 call fel_tic (fel_t_stats$)
 call fel_stats_record (stats, fbeam, ffield, z_now, ie, with_angles, bdiag_arr, fpow_arr, fonax_arr, serr)
@@ -1218,6 +1230,15 @@ call fel_toc (fel_t_stats$)
 if (serr) then
   err_flag = .true.;  return
 endif
+
+! The WebAssembly build hands each record to the page as it is taken, since the page
+! cannot read the stats file before the run ends (wasm/src/lucifer_live.c).
+
+#ifdef LUCIFER_WASM
+call fel_stats_exit_light (stats, live_pow, live_ene, live_bun)
+call lucifer_live_row (stats%irec, stats%nrec, z_now, live_pow, live_ene, live_bun, stats%nslice, &
+                       stats%f_power(:, stats%irec), stats%bunching(:, stats%irec))
+#endif
 
 ! The frame series follows the comb. A frame carries the index of the row just taken,
 ! so the two read on one axis. Every caller of this routine is a comb position. On the

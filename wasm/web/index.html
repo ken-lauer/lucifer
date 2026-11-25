@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lucifer in the browser</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6861; --line: #dcd8cf;
+    --accent: #b4451f; --accent-2: #2a6f97; --grid: #ece8df;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --panel: #1f1e1c; --ink: #ece9e2; --muted: #9a968c; --line: #35332f;
+      --accent: #ff8a5c; --accent-2: #7cc0e8; --grid: #2a2926;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 20px 16px 8px; max-width: 1200px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); max-width: 70ch; }
+  main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 16px;
+         padding: 12px 16px 32px; max-width: 1200px; margin: 0 auto; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+            padding: 12px; min-width: 0; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+       margin: 0 0 8px; font-weight: 600; }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  select, textarea, button { font: inherit; color: var(--ink); background: var(--bg);
+                             border: 1px solid var(--line); border-radius: 6px; }
+  select { width: 100%; padding: 6px 8px; margin-bottom: 10px; }
+  textarea { width: 100%; height: 300px; padding: 8px; font: 12.5px/1.4 var(--mono);
+             resize: vertical; white-space: pre; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  button { padding: 7px 16px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #status { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .plots { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 1000px) { .plots { grid-template-columns: 1fr; } }
+  canvas { width: 100%; height: 240px; display: block; }
+  #log { font: 11.5px/1.2 var(--mono); white-space: pre; overflow: auto; max-height: 360px;
+         margin: 0; color: var(--ink); }
+  #outputs a { display: inline-block; margin: 0 12px 4px 0; color: var(--accent-2); font-size: 13px; }
+  .stack { display: grid; gap: 16px; align-content: start; min-width: 0; }
+  footer { max-width: 1200px; margin: 0 auto; padding: 0 16px 24px; color: var(--muted); font-size: 13px; }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Lucifer in the browser</h1>
+  <p>The FEL tracker and Bmad, compiled to WebAssembly and running on one thread of this
+     page. Nothing is sent anywhere: the run and its files stay in this tab.</p>
+</header>
+<main>
+  <div class="stack">
+    <section>
+      <h2>Input</h2>
+      <label for="example">Example</label>
+      <select id="example"></select>
+      <label for="device">Device</label>
+      <select id="device">
+        <option value="off">CPU, one thread</option>
+        <option value="webgpu">WebGPU (single precision, averaged step)</option>
+      </select>
+      <label for="input">Input file</label>
+      <textarea id="input" spellcheck="false"></textarea>
+      <div class="row">
+        <button id="run" class="primary" disabled>Run</button>
+        <button id="cancel" disabled>Cancel</button>
+        <span id="status">Loading…</span>
+      </div>
+    </section>
+    <section>
+      <h2>Output files</h2>
+      <div id="outputs"><span id="status2" style="color: var(--muted); font-size: 13px">None yet.</span></div>
+    </section>
+  </div>
+  <div class="stack">
+    <section>
+      <h2>Along the line</h2>
+      <div class="plots">
+        <canvas id="power"></canvas>
+        <canvas id="bunching"></canvas>
+      </div>
+    </section>
+    <section id="slices" hidden>
+      <h2>Along the window, at the last record</h2>
+      <div class="plots">
+        <canvas id="slicePower"></canvas>
+        <canvas id="sliceBunching"></canvas>
+      </div>
+    </section>
+    <section>
+      <h2>Printout</h2>
+      <pre id="log"></pre>
+    </section>
+  </div>
+</main>
+<footer>
+  Lucifer <span id="version"></span>, GPL-3.0-only (<a href="LICENSE">license</a>). Built with
+  Bmad, HDF5, FFTW and toml-f.
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
