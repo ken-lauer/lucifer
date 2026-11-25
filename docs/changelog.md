@@ -15,11 +15,10 @@ of that history. The entries before that date describe that branch.
   input file and plots its records as they are taken, and its stats files agree with a native run
   to between 8e-13 and 1.3e-5 on four examples. `run.device = "webgpu"` asks for the new backend
   (`src/device/lucifer_webgpu.cpp`), which a native build carries in place of Metal when configured
-  with `LUCIFER_DAWN_ROOT` and the WebAssembly build carries in a browser. It runs the averaged
-  step and the unaveraged mode under the slices propagator, with the field set, the chamber wake
-  and slice migration, and refuses the spectral propagator. `check_device.py --device webgpu`
-  passes 203 of the 204 checks it reaches before the spectral propagator, inside the Metal ceilings,
-  and its lockstep levels are the Metal backend's except in the transverse map, about 3 ulp
+  with `LUCIFER_DAWN_ROOT` and the WebAssembly build carries in a browser. It covers what the
+  Metal backend covers except `run.device_timing`. `check_device.py`, which gained `--device`,
+  passes 301 of its 302 checks on it inside the Metal ceilings, where the Metal backend passes 300
+  on the same machine, and its lockstep levels are the Metal backend's except in the transverse map, about 3 ulp
   against 1.3. `lucifer --version` now names the backend a build carries, `metal`, `webgpu` or none, and a
   build asked for the other one refuses by name. The device seam gained `luc_dev_backend` for
   that. Measurements and limits are in `wasm/README.md`.

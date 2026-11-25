@@ -151,13 +151,13 @@ class Run:
     """One run of the emitter: what it was started with, and what it radiated."""
 
     def __init__(self, name, und, n_period, window, grid=128, emit=1e-14, sig_pz=1e-6, filter="F",
-                 n_wavelength=1, n_loaded=1, n_particle=512, seed=777, lines="", extra="", device=False):
+                 n_wavelength=1, n_loaded=1, n_particle=512, seed=777, lines="", extra="", device=""):
         self.name, self.und, self.n_period, self.window = name, und, n_period, window
         self.grid, self.emit, self.sig_pz, self.filter = grid, emit, sig_pz, filter
         self.n_wavelength, self.n_loaded, self.n_particle = n_wavelength, n_loaded, n_particle
         self.seed, self.lines, self.extra, self.device = seed, lines, extra, device
         if device:
-            self.extra += '  device = "metal"\n'
+            self.extra += f'  device = "{device}"\n'
         self.u = ur.Undulator(und["e_tot"], und["b_max"], und["l_period"], n_period, und["helical"])
 
     def start(self, exe, wd, threads="4"):
@@ -428,14 +428,14 @@ def unaveraged(run, rec):
     with_angle(run, label, 0.14, b, rec)
 
 
-def on_device(exe, wd):
+def on_device(exe, wd, device="metal"):
     """The 55-period undulator on the device and on the CPU, in a window that holds the
     whole pulse: the device's line and level as the CPU's are held, and the planes of the
     two pulses against each other. Called by check_device.py. Returns whether it passed."""
     b = BOUNDS["device"]
-    label = "undulator spectrum, FLASH1, 55 periods, run.device = metal"
+    label = f"undulator spectrum, FLASH1, 55 periods, run.device = {device}"
     cpu = Run("us_dev_cpu", FLASH, 55, 129, lines="use, SEG55")
-    run = Run("us_dev", FLASH, 55, 129, lines="use, SEG55", device=True)
+    run = Run("us_dev", FLASH, 55, 129, lines="use, SEG55", device=device)
     for r in (cpu, run):
         r.start(exe, wd)
         r.read(wd, keep_planes=False)

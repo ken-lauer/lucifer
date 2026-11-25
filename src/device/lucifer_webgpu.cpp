@@ -2,14 +2,13 @@
 // standard webgpu.h: it builds natively with Dawn and for the browser with Emscripten's
 // emdawnwebgpu port, where a wait on the device suspends the WebAssembly stack (JSPI).
 //
-// It carries the averaged step and the unaveraged mode under the slices propagator: the
-// field set (harmonic members, or two polarization planes), the chamber wake and the
-// source filter, one plane a slice. What else the Metal backend carries is refused with
-// a reason: the spectral propagator and per-pass timing.
+// It carries what the Metal backend does but per-pass timing, which it refuses: the
+// averaged step and the unaveraged mode, the field set (harmonic members, or two
+// polarization planes), the chamber wake, the source filter and the spectral propagator.
 //
 // The kernels are lucifer_metal.mm's, transcribed to WGSL: trk_half, push, zero_src,
-// deposit, unavg_push, unavg_kick, unavg_spont and the four-pass transform, with the same
-// shapes. Four things differ from that file, and they are what a reader should check
+// deposit, unavg_push, unavg_kick, unavg_spont, field_energy, tau_pass and the four-pass
+// transform, with the same shapes. Four things differ from that file, and they are what a reader should check
 // first.
 //
 //   64-bit integers. WGSL has none, so the phase accumulator and the fixed-point source
@@ -203,6 +202,7 @@ struct PushPar {
   ncret_lo: u32, ncret_hi: u32,   // minus the step's phi0 advance, in ticks
   nf: u32, npol: u32,
   wake: u32,                      // 1 = add the slice's chamber-wake decrement to gamma
+  n_per: u32, ntot: u32,          // slices a plane, and the planes of a set with the pad
 }
 @group(0) @binding(0) var<storage, read_write> G: array<f32>;
 @group(0) @binding(1) var<storage, read_write> U: array<u32>;
@@ -216,6 +216,36 @@ struct PushPar {
 
 struct Acc { gg: f32, pp: f32 }
 alias RP = array<vec2f, 9>;
+
+fn gather4(b: u32, wx: f32, wy: f32) -> vec2f {
+  return F[b] * (wx * wy)
+       + F[b + 1u] * ((1.0 - wx) * wy)
+       + F[b + P.ngrid] * (wx * (1.0 - wy))
+       + F[b + P.ngrid + 1u] * ((1.0 - wx) * (1.0 - wy));
+}
+
+// The record planes a beam slice reads and the second's weight, fel_field_sample: with
+// one plane a slice the plane at the slice alone, else the plane at or below it and the
+// one above by the linear weight along tau. The ring offset applies to the window's
+// planes, which the pad follows unrotated.
+struct Planes { fs: u32, fs2: u32, w2: f32 }
+fn slice_planes(is: u32) -> Planes {
+  if (P.n_per == 1u) {
+    let fs = (is + P.first) % P.nplane;
+    return Planes(fs, fs, 0.0);
+  }
+  let jp = is / P.n_per;
+  return Planes((jp + P.first) % P.nplane, (jp + 1u + P.first) % P.nplane,
+                f32(is - jp * P.n_per) / f32(P.n_per));
+}
+
+// One plane set's field at a slice: the plane, or the two about it by their weights.
+fn gather_set(blk: u32, pl: Planes, cell: u32, wx: f32, wy: f32) -> vec2f {
+  let nn = P.ngrid * P.ngrid;
+  let c = gather4((blk + pl.fs) * nn + cell, wx, wy);
+  if (pl.w2 > 0.0) { return c * (1.0 - pl.w2) + gather4((blk + pl.fs2) * nn + cell, wx, wy) * pl.w2; }
+  return c;
+}
 
 // fel_ode_multi's sum: every member's gathered phasor times its own rotator at its own
 // phase h*d. One member with h = 1 is the single-field stage, term for term.
@@ -232,12 +262,6 @@ fn ode(g: f32, d: f32, btpar: f32, rp: ptr<function, RP>, is: u32, k: Acc) -> Ac
   return Acc(k.gg + ctmp.y / gam_l, k.pp + 0.5 * P.ks * (P.qres * (1.0 + P.qmut) - q_l));
 }
 
-fn gather4(b: u32, wx: f32, wy: f32) -> vec2f {
-  return F[b] * (wx * wy)
-       + F[b + 1u] * ((1.0 - wx) * wy)
-       + F[b + P.ngrid] * (wx * (1.0 - wy))
-       + F[b + P.ngrid + 1u] * ((1.0 - wx) * (1.0 - wy));
-}
 
 @compute @workgroup_size(256)
 fn push(@builtin(global_invocation_id) id: vec3u) {
@@ -273,14 +297,13 @@ fn push(@builtin(global_invocation_id) id: vec3u) {
     let jx = i32(fx);
     let jy = i32(fy);
     if (jx >= 0 && jy >= 0 && jx + 1 < i32(P.ngrid) && jy + 1 < i32(P.ngrid)) {
-      let fs = (is + P.first) % P.nplane;
-      let nn = P.ngrid * P.ngrid;
+      let pl = slice_planes(is);
       let cell = u32(jy) * P.ngrid + u32(jx);
       for (var m = 0u; m < P.nf; m++) {
         // Two live planes couple as conj(pol).E. One plane takes the field untouched.
-        var c = gather4((m * P.npol * P.nplane + fs) * nn + cell, wx, wy);
+        var c = gather_set(m * P.npol * P.ntot, pl, cell, wx, wy);
         if (P.npol == 2u) {
-          let c1 = gather4(((m * 2u + 1u) * P.nplane + fs) * nn + cell, wx, wy);
+          let c1 = gather_set((m * 2u + 1u) * P.ntot, pl, cell, wx, wy);
           c = cmul(S.polc.xy, c) + cmul(S.polc.zw, c1);
         }
         let s = S.f[m].rtmp * awloc;
@@ -334,6 +357,7 @@ struct DepPar {
   gridmax: f32, dgrid: f32, kx: f32, ky: f32, ax: f32, ay: f32, cos_t: f32, sin_t: f32,
   gam0: f32, dscale: f32, gam_floor: f32,
   ngrid: u32, npart: u32, nslice: u32, first: u32, mutate: u32, nplane: u32, n: u32, nf: u32,
+  n_per: u32,   // slices a plane
 }
 @group(0) @binding(0) var<storage, read_write> S: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> T: array<vec4f>;   // x, px, y, py
@@ -372,6 +396,22 @@ fn scatter4(idx: u32, wx: f32, wy: f32, cp: vec2f) {
   dcell = 2u * (idx + P.ngrid + 1u);
   acc_fixed(dcell, w * cp.x);
   acc_fixed(dcell + 1u, w * cp.y);
+}
+
+
+// The record planes a beam slice reads and the second's weight, fel_field_sample: with
+// one plane a slice the plane at the slice alone, else the plane at or below it and the
+// one above by the linear weight along tau. The ring offset applies to the window's
+// planes, which the pad follows unrotated.
+struct Planes { fs: u32, fs2: u32, w2: f32 }
+fn slice_planes(is: u32) -> Planes {
+  if (P.n_per == 1u) {
+    let fs = (is + P.first) % P.nplane;
+    return Planes(fs, fs, 0.0);
+  }
+  let jp = is / P.n_per;
+  return Planes((jp + P.first) % P.nplane, (jp + 1u + P.first) % P.nplane,
+                f32(is - jp * P.n_per) / f32(P.n_per));
 }
 
 // The check's failure hook: quantize to 256 ulps of the value.
@@ -417,7 +457,8 @@ fn deposit(@builtin(global_invocation_id) id: vec3u) {
   var d = phase_of(U[2u * gid]);
   if (P.mutate != 0u) { d = coarsen256(d); }
 
-  let fs = (is + P.first) % P.nplane;
+  let pl = slice_planes(is);
+  let nn = P.ngrid * P.ngrid;
   let cell = u32(jy) * P.ngrid + u32(jx);
   // Every member is written from the one particle at its own phase h*theta and scale,
   // into its own source plane.
@@ -426,7 +467,16 @@ fn deposit(@builtin(global_invocation_id) id: vec3u) {
     let dm = SP.f[m].h * d;
     let b = BASE[m * P.nslice + is];
     let cp = cmul(vec2f(-b.y, b.x), vec2f(cos(dm), -sin(dm))) * ppart;
-    scatter4((m * P.nplane + fs) * P.ngrid * P.ngrid + cell, wx, wy, cp);
+    let idx = (m * P.nplane + pl.fs) * nn + cell;
+    if (P.n_per == 1u) {
+      scatter4(idx, wx, wy, cp);
+    } else {
+      // A field coarser than the slices: the two planes about the slice take the linear
+      // weights divided by the slices a plane, fel_spectral_deposit_coarse.
+      let fac = 1.0 / f32(P.n_per);
+      scatter4(idx, wx, wy, cp * ((1.0 - pl.w2) * fac));
+      if (pl.w2 > 0.0) { scatter4((m * P.nplane + pl.fs2) * nn + cell, wx, wy, cp * (pl.w2 * fac)); }
+    }
   }
 }
 )WGSL";
@@ -750,15 +800,165 @@ fn unavg_spont(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index
 }
 )WGSL";
 
+// The field's energy for the unaveraged ledger under the spectral propagator: sum|E|^2
+// over one chunk of one plane, reduced as unavg_spont reduces the source and written to
+// the chunk's own slot of the set the uniform names.
+const char *kFieldEnergy = R"WGSL(
+struct EnergyPar { nn: u32, groups: u32, base: u32, pad: u32 }
+@group(0) @binding(0) var<storage, read> F: array<vec2f>;
+@group(0) @binding(1) var<storage, read_write> ACC: array<f32>;
+@group(0) @binding(2) var<uniform> P: EnergyPar;
+
+var<workgroup> sh: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn field_energy(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let base = tg.y * P.nn;
+  var acc = 0.0;
+  for (var i = tg.x * 256u + t; i < P.nn; i += P.groups * 256u) {
+    let v = F[base + i];
+    acc += v.x * v.x + v.y * v.y;
+  }
+  sh[t] = acc;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (t < s) { sh[t] += sh[t + s]; }
+    workgroupBarrier();
+  }
+  if (t == 0u) { ACC[P.base + tg.y * P.groups + tg.x] = sh[0]; }
+}
+)WGSL";
+
+// The spectral propagator's pass along tau, lucifer_metal.mm's tau_pass: on every line
+// (ix, iy) of one (member, polarization) block the window's planes in ring order and the
+// pad's are transformed along tau, multiplied by the kernel factors or by the slip's
+// ramp, with the plane at the pad's first slot read into the bank at a crossing,
+// transformed back and scaled, and after a slip attenuated by the sponge. The stages of
+// the mixed-radix transform are planned at init and written by tauStages below, since
+// WGSL has no templates: one function a stage, its radix and sizes as constants.
+const char *kTau = R"WGSL(
+struct TauPar {
+  s_a: f32, s_b: f32, inv_n: f32, pad: f32,
+  n: u32, nplane: u32, npad: u32, nfree: u32, nsponge: u32, first: u32, ntot: u32, npol: u32,
+  transverse: u32, n_cross: u32, slot: u32, sponge: u32,
+}
+@group(0) @binding(0) var<storage, read_write> F: array<vec2f>;
+@group(0) @binding(1) var<storage, read> W: array<vec2f>;
+@group(0) @binding(2) var<storage, read> AX: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> BANK: array<vec2f>;
+@group(0) @binding(4) var<storage, read> SPONGE: array<f32>;
+@group(0) @binding(5) var<uniform> P: TauPar;
+
+var<workgroup> X: array<vec2f, TAU_MEM>;
+var<workgroup> red: array<vec2f, 256>;
+
+// The ramp exp(-i kappa_m delta) with kappa_m delta = 2 pi m' s / n, m' the signed mode
+// index and s the shift in planes.
+fn tau_ramp(t: u32, s: f32) {
+  let f = -2.0 * 3.14159265358979323846 * s / f32(TAU_N);
+  for (var i = t; i < TAU_N * TAU_B; i += 256u) {
+    let m = i / TAU_B;
+    var mp = i32(m);
+    if (2u * m > TAU_N - 1u) { mp = i32(m) - i32(TAU_N); }
+    let a = f * f32(mp);
+    // The rotator is brought back to unit length by one Newton step. WGSL promises no
+    // precise cosine and sine, and a pair a few ulp off the circle scales every mode of
+    // every slip pass the same way, which the bank's ledger sees as energy.
+    let r = vec2f(cos(a), sin(a));
+    X[i] = cmul(X[i], r * (1.5 - 0.5 * dot(r, r)));
+  }
+}
+
+TAU_STAGE_FUNCTIONS
+
+@compute @workgroup_size(256)
+fn tau_pass(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let nn = NG * NG;
+  let block = tg.y;
+  let member = block / P.npol;
+  let cell0 = tg.x * TAU_B;
+  let pbase = block * P.ntot;
+  let total = TAU_N * TAU_B;
+
+  for (var i = t; i < total; i += 256u) {
+    let j = i / TAU_B;
+    let l = i - j * TAU_B;
+    var src = j;
+    if (j < P.nplane) { src = (j + P.first) % P.nplane; }
+    X[i] = F[(pbase + src) * nn + cell0 + l];
+  }
+  workgroupBarrier();
+  tau_stages(t);
+
+  // The spectrum, mode m of line l at X[m B + l]. The kernel factors are one table read
+  // twice, since the grid is square.
+  if (P.transverse != 0u) {
+    let ax = member * NG * TAU_N;
+    for (var i = t; i < total; i += 256u) {
+      let m = i / TAU_B;
+      let c = cell0 + (i - m * TAU_B);
+      X[i] = cmul(X[i], cmul(AX[ax + (c % NG) * TAU_N + m], AX[ax + (c / NG) * TAU_N + m]));
+    }
+  }
+  if (P.s_a != 0.0) { tau_ramp(t, P.s_a); }
+  if (P.n_cross != 0u) {
+    // The plane at the pad's first slot, window index nplane, read from the unnormalized
+    // spectrum: sum_m X_m e^{+2 pi i m nplane / n} / n. The threads split each line's n
+    // terms into 256 / B partial sums, reduced through red.
+    workgroupBarrier();
+    let parts = 256u / TAU_B;
+    let l = t % TAU_B;
+    let pt = t / TAU_B;
+    let dw = (parts * P.nplane) % TAU_N;
+    var iw = (pt * P.nplane) % TAU_N;
+    var acc = vec2f(0.0);
+    for (var m = pt; m < TAU_N; m += parts) {
+      var wi = 0u;
+      if (iw != 0u) { wi = TAU_N - iw; }
+      acc += cmul(X[m * TAU_B + l], W[wi]);
+      iw += dw;
+      if (iw >= TAU_N) { iw -= TAU_N; }
+    }
+    red[t] = acc;
+    workgroupBarrier();
+    if (t < TAU_B) {
+      var sum = vec2f(0.0);
+      for (var q = 0u; q < parts; q++) { sum += red[q * TAU_B + t]; }
+      BANK[(block * BANK_SLOTS + P.slot) * nn + cell0 + t] = sum * P.inv_n;
+    }
+    if (P.s_b != 0.0) { tau_ramp(t, P.s_b); }
+  }
+
+  // The inverse transform as the forward one on the conjugate spectrum.
+  workgroupBarrier();
+  for (var i = t; i < total; i += 256u) { X[i] = vec2f(X[i].x, -X[i].y); }
+  workgroupBarrier();
+  tau_stages(t);
+
+  // Back in window order, conjugated and scaled by 1/n, and the sponge's weight on the
+  // pad's last slots after a slip pass.
+  for (var i = t; i < total; i += 256u) {
+    let j = i / TAU_B;
+    let l = i - j * TAU_B;
+    var dst = j;
+    if (j < P.nplane) { dst = (j + P.first) % P.nplane; }
+    var v = vec2f(X[i].x, -X[i].y) * P.inv_n;
+    if (P.sponge != 0u && j >= P.nplane + P.nfree) { v = v * SPONGE[j - P.nplane - P.nfree]; }
+    F[(pbase + dst) * nn + cell0 + l] = v;
+  }
+}
+)WGSL";
+
 // The transform, lucifer_metal.mm's four-step Cooley-Tukey N = REGS x LANES with the
 // shapes written in as constants. The register arrays are 32 long for every shape, since
 // a WGSL function takes a pointer to one array type.
 const char *kFft = R"WGSL(
 alias A32 = array<vec2f, 32>;
 
-// ppm is the planes of D a member has, npol times nplane for the field and nplane for
-// the source, which is per member. pol is the polarization pair the field add writes.
-struct FftPar { sgn: f32, scale: f32, sinv: f32, pad: f32, ppm: u32, npol: u32, nplane: u32, pad2: u32, pol: vec4f }
+// ppm is the planes of D a member has, npol times ntot for the field and nplane for the
+// source, which is per member, ntot the planes of one polarization with the pad's after
+// the window's nplane, and pol the polarization pair the field add writes.
+struct FftPar { sgn: f32, scale: f32, sinv: f32, pad: f32, ppm: u32, npol: u32, nplane: u32, ntot: u32, pol: vec4f }
 
 @group(0) @binding(0) var<storage, read_write> D: array<vec2f>;
 @group(0) @binding(1) var<storage, read> W: array<vec2f>;
@@ -931,12 +1131,14 @@ fn fft_cols(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) t
 // plane's polarization factor when two planes are live.
 fn src_offset(plane: u32) -> u32 {
   let m = plane / FP.ppm;
-  let is = (plane % FP.ppm) % FP.nplane;
+  let is = (plane % FP.ppm) % FP.ntot;
   return (m * FP.nplane + is) * NG * NG;
 }
+// A pad plane of the spectral propagator takes no source.
+fn has_src(plane: u32) -> bool { return (plane % FP.ppm) % FP.ntot < FP.nplane; }
 fn src_pol(plane: u32, v: vec2f) -> vec2f {
   if (FP.npol != 2u) { return v; }
-  if ((plane % FP.ppm) / FP.nplane == 0u) { return cmul(FP.pol.xy, v); }
+  if ((plane % FP.ppm) / FP.ntot == 0u) { return cmul(FP.pol.xy, v); }
   return cmul(FP.pol.zw, v);
 }
 
@@ -948,13 +1150,16 @@ fn fft_cols_add(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_inde
   let col = tg.x * CC_COLS + c;
   let b = tg.y * NG * NG + col;
   let sb = src_offset(tg.y) + col;
+  let live = has_src(tg.y);
   var a: A32;
   for (var n1 = 0u; n1 < REGS; n1++) { a[n1] = D[b + (LANES * n1 + lane) * NG]; }
   fftN(&a, c * NG, lane, FP.sgn);
   for (var cc = 0u; cc < CHUNK; cc++) {
     for (var j = 0u; j < LANES; j++) {
       let q = outk(lane, cc, j) * NG;
-      D[b + q] = a[cc * LANES + j] * FP.scale + 2.0 * src_pol(tg.y, SRC[sb + q]);
+      var v = a[cc * LANES + j] * FP.scale;
+      if (live) { v += 2.0 * src_pol(tg.y, SRC[sb + q]); }
+      D[b + q] = v;
     }
   }
 }
@@ -966,13 +1171,16 @@ fn fft_cols_add_fix(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_
   let col = tg.x * CC_COLS + c;
   let b = tg.y * NG * NG + col;
   let sb = src_offset(tg.y) + col;
+  let live = has_src(tg.y);
   var a: A32;
   for (var n1 = 0u; n1 < REGS; n1++) { a[n1] = D[b + (LANES * n1 + lane) * NG]; }
   fftN(&a, c * NG, lane, FP.sgn);
   for (var cc = 0u; cc < CHUNK; cc++) {
     for (var j = 0u; j < LANES; j++) {
       let q = outk(lane, cc, j) * NG;
-      D[b + q] = a[cc * LANES + j] * FP.scale + 2.0 * src_pol(tg.y, dec_fixed(sb + q));
+      var v = a[cc * LANES + j] * FP.scale;
+      if (live) { v += 2.0 * src_pol(tg.y, dec_fixed(sb + q)); }
+      D[b + q] = v;
     }
   }
 }
@@ -1006,11 +1214,11 @@ struct TrkPar {
 };
 struct PushPar {
     float dz, ks, qres, gam0, p0_mc, kx, ky, ax, ay, cos_t, sin_t, gridmax, dgrid, aw, qmut;
-    uint32_t ngrid, npart, nslice, first, nplane, n, ncret_lo, ncret_hi, nf, npol, wake;
+    uint32_t ngrid, npart, nslice, first, nplane, n, ncret_lo, ncret_hi, nf, npol, wake, n_per, ntot;
 };
 struct DepPar {
     float gridmax, dgrid, kx, ky, ax, ay, cos_t, sin_t, gam0, dscale, gam_floor;
-    uint32_t ngrid, npart, nslice, first, mutate, nplane, n, nf;
+    uint32_t ngrid, npart, nslice, first, mutate, nplane, n, nf, n_per;
 };
 struct SetPar {
     float f[LUC_DEV_MAX_FIELD][4];   // h, rtmp, scl, pad
@@ -1018,7 +1226,7 @@ struct SetPar {
 };
 struct FftPar {
     float sgn, scale, sinv, pad;
-    uint32_t ppm, npol, nplane, pad2;
+    uint32_t ppm, npol, nplane, ntot;
     float pol[4];
 };
 struct WrapPar { uint32_t lo, hi, n, pad; };
@@ -1028,6 +1236,11 @@ struct UnavgPar {
     uint32_t ngrid, npart, nslice, first, helical, mutate, npol, field_general, pstride, n, fq_base, cb_base;
 };
 struct SpontPar { uint32_t nn, groups; float sinv, fac; };
+struct EnergyPar { uint32_t nn, groups, base, pad; };
+struct TauPar {
+    float s_a, s_b, inv_n, pad;
+    uint32_t n, nplane, npad, nfree, nsponge, first, ntot, npol, transverse, n_cross, slot, sponge;
+};
 
 // The spontaneous reduction's shape, mirroring the 256 threads of unavg_spont. One
 // workgroup owns one accumulator slot, so the count is part of the layout.
@@ -1145,7 +1358,7 @@ double now ()
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-struct Bound { uint32_t binding; WGPUBuffer buffer; };
+struct Bound { uint32_t binding; WGPUBuffer buffer; uint64_t offset = 0; uint64_t size = WGPU_WHOLE_SIZE; };
 
 struct Kernel {
     WGPUComputePipeline pipeline {nullptr};
@@ -1154,14 +1367,25 @@ struct Kernel {
 
 struct Impl {
     int nslice {0}, npart {0}, ngrid {0}, nfield {1}, npol {1};
+    // The record along tau: nplane planes of the window, and under the spectral
+    // propagator the pad's nfree free and nsponge sponge planes after them, ntot in all
+    // per (member, polarization). With one plane a slice and no pad, nplane is nslice.
+    int nplane {0}, nfree {0}, nsponge {0}, ntot {0};
+    bool spectral {false};
+    // The transform along tau: the lines a workgroup carries and its stages' radices.
+    int tauB {1}, tauStages {0};
+    uint32_t tauRadix[16] {0};
     int lanes {0}, regs {0}, rowsPerTG {0}, colsPerTG {0};
     size_t np {0}, nn {0};
 
     // The member-major set, lucifer_metal.mm's arithmetic: a plane is one slice of one
-    // member's one polarization, and the source is one plane a slice of one member.
-    size_t plane (int im, int ip, int is) const { return ((size_t) im * npol + ip) * nslice + is; }
-    size_t nplanes () const { return (size_t) nfield * npol * nslice; }
-    size_t nsrc () const { return (size_t) nfield * nslice; }
+    // member's one polarization, the pad's planes following the window's in each
+    // (member, polarization) block, the source is one window plane of one member, and
+    // the rotators are one a slice of one member.
+    size_t plane (int im, int ip, int is) const { return ((size_t) im * npol + ip) * ntot + is; }
+    size_t nplanes () const { return (size_t) nfield * npol * ntot; }
+    size_t nsrc () const { return (size_t) nfield * nplane; }
+    size_t nbase () const { return (size_t) nfield * nslice; }
 
     WGPUBuffer bT {}, bG {}, bU {}, bW {};   // bT is (x, px, y, py) a particle
     WGPUBuffer bField {}, bSrc {}, bSrcI {}, bExpK {}, bSig {}, bTw {}, bBase {}, bBaseDep {};
@@ -1170,6 +1394,9 @@ struct Impl {
     // The unaveraged mode's own: the record step's baseline energies, the per-substep
     // stage factors and carrier rotators, the ledger's partials and the uniforms.
     WGPUBuffer bG0 {}, bFQ {}, bCB {}, bSpont {}, uUnavg[2] {}, uSpont {};
+    // The spectral propagator's own: the twiddles along tau, the kernel factors per
+    // member, the sponge's weights, the bank slots and the field-energy partials.
+    WGPUBuffer bTwT {}, bAxT {}, bSponge {}, bBank {}, bUE {}, uTau {}, uUE {};
     int nsub {0};
 
     // The host's copy of what a transfer touches (the header comment's second point).
@@ -1187,6 +1414,10 @@ struct Impl {
     Kernel kRowFixSrc, kColSrc, kRowMulSrc, kColSrcInv;
     Kernel kWShift, kWPhase;
     Kernel kUPush[2], kUKick, kUSpont, kRowAddFix, kColFieldInv;
+    Kernel kTau, kUE, kRowFieldInv;
+    // The unaveraged solve under the spectral propagator runs on the window's planes of
+    // each polarization block alone: four kernels a block, bound at the block's offset.
+    std::vector<Kernel> kBlock;
     std::vector<WGPUComputePipeline> pipelines;
 
     int64_t bytes {0};
@@ -1236,7 +1467,8 @@ struct Impl {
             WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
             e.binding = b.binding;
             e.buffer = b.buffer;
-            e.size = WGPU_WHOLE_SIZE;
+            e.offset = b.offset;
+            e.size = b.size;
             entries.push_back(e);
         }
         WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(p, 0);
@@ -1273,6 +1505,38 @@ struct Impl {
         kDep = bind(kDep.pipeline, {{0, bSrcI}, {1, bT}, {2, bG}, {3, bU}, {4, bW}, {5, bBaseDep},
                                     {6, uDep}, {7, bFault}, {8, uSet}});
         bindUnavg();
+    }
+
+    // One pass along tau's constants, the caller setting what its pass adds.
+    TauPar tauPar () const
+    {
+        TauPar Q;
+        memset(&Q, 0, sizeof(Q));
+        Q.inv_n = 1.0f / (float) ntot;
+        Q.n = (uint32_t) ntot;
+        Q.nplane = (uint32_t) nplane;
+        Q.npad = (uint32_t) (nfree + nsponge);
+        Q.nfree = (uint32_t) nfree;
+        Q.nsponge = (uint32_t) nsponge;
+        Q.ntot = (uint32_t) ntot;
+        Q.npol = (uint32_t) npol;
+        return Q;
+    }
+
+    // Encode into one compute pass and submit it.
+    template <class Encode> void submit (Encode encode)
+    {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gGpu.device, nullptr);
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
+        encode(pass);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(gGpu.queue, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+        wgpuCommandEncoderRelease(enc);
+        submitted();
+        stale = true;
     }
 
     // The unaveraged kernels, bound once the record step's buffers exist (luc_dev_unavg_begin).
@@ -1413,7 +1677,8 @@ struct Impl {
         releaseParticles();
         for (WGPUBuffer b : {bField, bSrc, bSrcI, bExpK, bSig, bTw, bBase, bBaseDep, bProbe, bPh, bFault,
                              uTrk[0], uTrk[1], uPush, uDep, uSet, uFwd, uInv, uSrcFwd, uSrcInv, uWrap,
-                             bFQ, bCB, bSpont, uUnavg[0], uUnavg[1], uSpont})
+                             bFQ, bCB, bSpont, uUnavg[0], uUnavg[1], uSpont,
+                             bTwT, bAxT, bSponge, bBank, bUE, uTau, uUE})
             if (b != nullptr) wgpuBufferRelease(b);
         for (WGPUComputePipeline p : pipelines) wgpuComputePipelineRelease(p);
     }
@@ -1432,6 +1697,121 @@ bool pickFFTShape (int ng, int &lanes, int &regs, int &rows, int &cols)
     case 1024: lanes = 32; regs = 32; rows =  2; cols =  4; return true;
     default:   return false;
     }
+}
+
+// The radices of the mixed-radix transform along tau, lucifer_metal.mm's tauPlan: 4
+// first, then 2, 3, 5 and 7, then the odd primes of what is left, each a direct sum.
+int tauPlan (int n, uint32_t *radix)
+{
+    int ns = 0, m = n;
+    while (m % 4 == 0 && ns < 16) { radix[ns++] = 4; m /= 4; }
+    while (m % 2 == 0 && ns < 16) { radix[ns++] = 2; m /= 2; }
+    for (int r = 3; r <= 7 && ns < 16; r += 2)
+        while (m % r == 0 && ns < 16) { radix[ns++] = (uint32_t) r; m /= r; }
+    for (int r = 11; m > 1 && ns < 16; r += 2)
+        while (m % r == 0 && ns < 16) { radix[ns++] = (uint32_t) r; m /= r; }
+    return (m == 1) ? ns : -1;
+}
+
+// The stages of the transform along tau as WGSL, one function a stage and tau_stages to
+// run them, lucifer_metal.mm's tau_stage and tau_stage_direct with the template
+// arguments written in. A stage of radix 2, 3, 4, 5 or 7 is a Stockham butterfly: a
+// thread takes the R inputs of one butterfly a round, multiplies all but the first by
+// the stage twiddle, and holds the R outputs of the R-point transform in registers
+// until a barrier lets any thread write. A larger prime is a direct R-term sum.
+std::string tauStages (int n, int tauB, int nstage, const uint32_t *radix)
+{
+    std::string out, calls;
+    uint32_t ns = 1;
+    for (int i = 0; i < nstage; i++) {
+        const uint32_t r = radix[i];
+        const bool bfly = (r == 2 || r == 3 || r == 4 || r == 5 || r == 7);
+        const uint32_t total = bfly ? (uint32_t) (n / r * tauB) : (uint32_t) (n * tauB);
+        const uint32_t rounds = (total + 255u) / 256u;
+        char head[512];
+        snprintf(head, sizeof(head),
+                 "fn tau_stage_%d(t: u32) {\n  const R = %uu;\n  const NS = %uu;\n  const nR = TAU_N / R;\n"
+                 "  const stride = nR / NS;\n  const total = %uu;\n  const rounds = %uu;\n",
+                 i, r, ns, total, rounds);
+        out += head;
+        if (bfly) {
+            out += "  var a: array<vec2f, " + std::to_string(rounds * r) + ">;\n";
+            out += R"WGSL(  for (var rd = 0u; rd < rounds; rd++) {
+    let i = rd * 256u + t;
+    if (i >= total) { continue; }
+    let q = i / TAU_B;
+    let l = i - q * TAU_B;
+    let oq = q / NS;
+    let jlo = q - oq * NS;
+    let j = oq * NS + jlo;
+    let b = rd * R;
+    a[b] = X[j * TAU_B + l];
+    for (var r = 1u; r < R; r++) { a[b + r] = cmul(X[(j + r * nR) * TAU_B + l], W[r * jlo * stride]); }
+)WGSL";
+            if (r == 2) {
+                out += "    let t0 = a[b];\n    a[b] = t0 + a[b + 1u];\n    a[b + 1u] = t0 - a[b + 1u];\n";
+            } else if (r == 3) {
+                // W_3 = -1/2 - i sqrt(3)/2.
+                out += "    let s3 = a[b + 1u] + a[b + 2u];\n    let u3 = a[b + 1u] - a[b + 2u];\n"
+                       "    let m3 = a[b] - 0.5 * s3;\n    let v3 = 0.86602540378443865 * vec2f(u3.y, -u3.x);\n"
+                       "    a[b] = a[b] + s3;\n    a[b + 1u] = m3 + v3;\n    a[b + 2u] = m3 - v3;\n";
+            } else if (r == 4) {
+                // W_4 = -i.
+                out += "    let t0 = a[b] + a[b + 2u];\n    let t1 = a[b] - a[b + 2u];\n"
+                       "    let t2 = a[b + 1u] + a[b + 3u];\n    let t3 = a[b + 1u] - a[b + 3u];\n"
+                       "    let s4 = vec2f(t3.y, -t3.x);\n    a[b] = t0 + t2;\n    a[b + 2u] = t0 - t2;\n"
+                       "    a[b + 1u] = t1 + s4;\n    a[b + 3u] = t1 - s4;\n";
+            } else {
+                // y_k = sum_r a_r W_R^{rk}, with W_R^{rk} = W_n[(r k mod R) n / R].
+                out += "    var y: array<vec2f, " + std::to_string(r) + ">;\n";
+                out += "    for (var k = 0u; k < R; k++) {\n      var yk = a[b];\n"
+                       "      for (var r = 1u; r < R; r++) { yk += cmul(a[b + r], W[((r * k) % R) * nR]); }\n"
+                       "      y[k] = yk;\n    }\n    for (var k = 0u; k < R; k++) { a[b + k] = y[k]; }\n";
+            }
+            out += R"WGSL(  }
+  workgroupBarrier();
+  for (var rd = 0u; rd < rounds; rd++) {
+    let i = rd * 256u + t;
+    if (i >= total) { continue; }
+    let q = i / TAU_B;
+    let l = i - q * TAU_B;
+    let oq = q / NS;
+    let jlo = q - oq * NS;
+    for (var k = 0u; k < R; k++) { X[((oq * R + k) * NS + jlo) * TAU_B + l] = a[rd * R + k]; }
+  }
+  workgroupBarrier();
+}
+)WGSL";
+        } else {
+            out += "  var acc: array<vec2f, " + std::to_string(rounds) + ">;\n";
+            out += R"WGSL(  for (var rd = 0u; rd < rounds; rd++) {
+    let i = rd * 256u + t;
+    if (i >= total) { continue; }
+    let o = i / TAU_B;
+    let l = i - o * TAU_B;
+    let oq = o / NS;
+    let k = oq % R;
+    let jlo = o - oq * NS;
+    let j = (oq / R) * NS + jlo;
+    var sum = vec2f(0.0);
+    for (var r = 0u; r < R; r++) {
+      sum += cmul(X[(j + r * nR) * TAU_B + l], W[(r * jlo * stride + r * k * nR) % TAU_N]);
+    }
+    acc[rd] = sum;
+  }
+  workgroupBarrier();
+  for (var rd = 0u; rd < rounds; rd++) {
+    let i = rd * 256u + t;
+    if (i < total) { X[i] = acc[rd]; }
+  }
+  workgroupBarrier();
+}
+)WGSL";
+        }
+        calls += "  tau_stage_" + std::to_string(i) + "(t);\n";
+        ns *= r;
+    }
+    return out + "fn tau_stages(t: u32) {\n" + calls + "}\n";
 }
 
 // Ties go to the larger grid, as in lucifer_metal.mm: dropping resolution silently is
@@ -1453,9 +1833,6 @@ int refuse (char *reason, int reason_len, const std::string &why)
     put_str(reason, reason_len, why);
     return 1;
 }
-
-const char *kCovers = "the WebGPU backend carries the averaged step and the unaveraged mode under the "
-                      "slices propagator, one plane a slice";
 
 void dispatch (WGPUComputePassEncoder pass, const Kernel &k, uint32_t nx, uint32_t ny = 1)
 {
@@ -1499,13 +1876,8 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
         snprintf(msg, sizeof(msg), "%d polarization planes; the device carries 1 or 2", npol);
         return refuse(reason, reason_len, msg);
     }
-    if (spectral != 0 || nplane != nslice) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "%s (asked: %d record planes for %d slices%s)",
-                 kCovers, nplane, nslice, spectral ? ", the spectral propagator" : "");
-        return refuse(reason, reason_len, msg);
-    }
-    (void) nfree;  (void) nsponge;
+    if (nplane < 1 || nfree < 0 || nsponge < 0)
+        return refuse(reason, reason_len, "the record needs at least one plane and a pad of zero or more");
 
     Impl *p = new Impl;
     if (!pickFFTShape(ngrid, p->lanes, p->regs, p->rowsPerTG, p->colsPerTG)) {
@@ -1534,8 +1906,40 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->ngrid = ngrid;
     p->nfield = nfield;
     p->npol = npol;
+    p->nplane = nplane;
+    p->nfree = spectral ? nfree : 0;
+    p->nsponge = spectral ? nsponge : 0;
+    p->ntot = p->nplane + p->nfree + p->nsponge;
+    p->spectral = (spectral != 0);
     p->nn = (size_t) ngrid * ngrid;
     const size_t nn = p->nn;
+
+    // The transform along tau is planned for the one length the window and its pad have,
+    // and the lines a workgroup carries are what a buffer of that length leaves room for
+    // in half the workgroup storage, as the Metal backend takes half its own.
+    if (p->spectral) {
+        const size_t nmax = (size_t) wgmem / 16;
+        if ((size_t) p->ntot > nmax) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "the window and its pad span %d planes along tau, and the device "
+                     "transforms up to %zu in its %u bytes of workgroup storage", p->ntot, nmax, wgmem);
+            delete p;
+            return refuse(reason, reason_len, msg);
+        }
+        p->tauStages = tauPlan(p->ntot, p->tauRadix);
+        if (p->tauStages < 0) {
+            delete p;
+            return refuse(reason, reason_len, "the transform along tau could not be planned");
+        }
+        int b = 1;
+        while (2 * b <= 64 && (size_t) (2 * b) * p->ntot <= nmax && (size_t) (2 * b) <= nn) b *= 2;
+        p->tauB = b;
+        if (nn / (size_t) b > 65535) {
+            delete p;
+            return refuse(reason, reason_len, "the pass along tau needs more workgroups than one WebGPU "
+                          "dispatch holds at this grid and window");
+        }
+    }
     if (p->nplanes() * nn * 16 > gGpu.limits.maxStorageBufferBindingSize ||
         (size_t) nslice * npart > (size_t) 65535 * 256) {
         delete p;
@@ -1551,8 +1955,8 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->bSig = p->storage((size_t) nfield * nn * 8);
     p->bTw = p->storage((size_t) ngrid * 8);
     // The rotators, and after the push's the wake's decrement a slice (kPush).
-    p->bBase = p->storage((p->nsrc() + (size_t) nslice) * 8);
-    p->bBaseDep = p->storage(p->nsrc() * 8);
+    p->bBase = p->storage((p->nbase() + (size_t) nslice) * 8);
+    p->bBaseDep = p->storage(p->nbase() * 8);
     p->bProbe = p->storage(4096 * 8);
     p->bPh = p->storage(4096 * 4);
     p->bFault = p->storage(4);
@@ -1570,10 +1974,34 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->hField.assign(p->nplanes() * nn * 2, 0.0f);
     p->hExpK.assign((size_t) nfield * nn * 2, 0.0f);
     p->hSig.assign((size_t) nfield * nn * 2, 0.0f);
-    p->hBase.assign((p->nsrc() + (size_t) nslice) * 2, 0.0f);
-    p->hBaseDep.assign(p->nsrc() * 2, 0.0f);
+    p->hBase.assign((p->nbase() + (size_t) nslice) * 2, 0.0f);
+    p->hBaseDep.assign(p->nbase() * 2, 0.0f);
     p->dirtyPlane.assign(p->nplanes(), 0);
     p->allocParticles();
+    if (p->spectral) {
+        p->bTwT = p->storage((size_t) p->ntot * 8);
+        p->bAxT = p->storage((size_t) nfield * ngrid * p->ntot * 8);
+        p->bSponge = p->storage(16 * 4);
+        p->bBank = p->storage((size_t) nfield * npol * LUC_DEV_BANK_SLOTS * nn * 8);
+        p->bUE = p->storage(2 * p->nplanes() * kSpontGroups * 4);
+        p->uTau = p->uniform(sizeof(TauPar));
+        p->uUE = p->uniform(sizeof(EnergyPar));
+        // The twiddles along tau, W_n[k] = e^{-2 pi i k/n}, and the sponge's weights,
+        // cos^2 falling from just under 1 to 0 at the pad's end, FP64 rounded once.
+        std::vector<float> tt((size_t) p->ntot * 2);
+        for (int m = 0; m < p->ntot; m++) {
+            const double a = -2.0 * M_PI * m / p->ntot;
+            tt[2*m] = (float) cos(a);
+            tt[2*m + 1] = (float) sin(a);
+        }
+        wgpuQueueWriteBuffer(gGpu.queue, p->bTwT, 0, tt.data(), tt.size() * 4);
+        float sw[16] = {0};
+        for (int j = 1; j <= p->nsponge && j <= 16; j++) {
+            const double w = cos(0.5 * M_PI * j / p->nsponge);
+            sw[j - 1] = (float) (w * w);
+        }
+        wgpuQueueWriteBuffer(gGpu.queue, p->bSponge, 0, sw, sizeof(sw));
+    }
 
     // The twiddle table, W_N = e^{-2 pi i m / N}, FP64 host trig rounded once.
     std::vector<float> tw((size_t) ngrid * 2);
@@ -1621,6 +2049,18 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->kUPush[1].pipeline = upush;
     p->kUKick.pipeline = p->pipeline(common + kUnavgPar + kUKick, "unavg_kick");
     p->kUSpont.pipeline = p->pipeline(common + kUSpont, "unavg_spont");
+    WGPUComputePipeline tau = nullptr, energy = nullptr;
+    if (p->spectral) {
+        char sizes[256];
+        snprintf(sizes, sizeof(sizes), "const NG: u32 = %du;\nconst TAU_N: u32 = %du;\nconst TAU_B: u32 = %du;\n"
+                 "const TAU_MEM: u32 = %du;\nconst BANK_SLOTS: u32 = %du;\n",
+                 ngrid, p->ntot, p->tauB, p->tauB * p->ntot, LUC_DEV_BANK_SLOTS);
+        std::string code = std::string(sizes) + kCommon + kTau;
+        const std::string mark = "TAU_STAGE_FUNCTIONS";
+        code.replace(code.find(mark), mark.size(), tauStages(p->ntot, p->tauB, p->tauStages, p->tauRadix));
+        tau = p->pipeline(code, "tau_pass");
+        energy = p->pipeline(kFieldEnergy, "field_energy");
+    }
     WGPUComputePipeline wshift = p->pipeline(common + kWrap, "wrap_shift");
     WGPUComputePipeline wphase = p->pipeline(common + kWrap, "wrap_phase");
 
@@ -1646,6 +2086,23 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->kColSrc = p->bind(cols, {{0, p->bSrc}, {1, p->bTw}, {2, p->uSrcFwd}});
     p->kRowMulSrc = p->bind(rowsMul, {{0, p->bSrc}, {1, p->bTw}, {2, p->uSrcInv}, {4, p->bSig}});
     p->kColSrcInv = p->bind(cols, {{0, p->bSrc}, {1, p->bTw}, {2, p->uSrcInv}});
+    p->kRowFieldInv = p->bind(rows, {{0, p->bField}, {1, p->bTw}, {2, p->uInv}});
+    if (p->spectral) {
+        p->kTau = p->bind(tau, {{0, p->bField}, {1, p->bTwT}, {2, p->bAxT}, {3, p->bBank}, {4, p->bSponge},
+                                {5, p->uTau}});
+        p->kUE = p->bind(energy, {{0, p->bField}, {1, p->bUE}, {2, p->uUE}});
+        // The unaveraged solve's four passes on the window's planes of each block.
+        const uint64_t fsize = (uint64_t) p->nplane * nn * 8;
+        for (int blk = 0; blk < nfield * npol; blk++) {
+            const uint64_t foff = (uint64_t) blk * p->ntot * nn * 8;
+            p->kBlock.push_back(p->bind(rowsAddFix, {{0, p->bField, foff, fsize}, {1, p->bTw}, {2, p->uFwd},
+                                                     {3, p->bSrcI, 2 * foff, 2 * fsize}}));
+            p->kBlock.push_back(p->bind(cols, {{0, p->bField, foff, fsize}, {1, p->bTw}, {2, p->uFwd}}));
+            p->kBlock.push_back(p->bind(rowsMul, {{0, p->bField, foff, fsize}, {1, p->bTw}, {2, p->uInv},
+                                                  {4, p->bExpK}}));
+            p->kBlock.push_back(p->bind(cols, {{0, p->bField, foff, fsize}, {1, p->bTw}, {2, p->uInv}}));
+        }
+    }
     p->kWShift = p->bind(wshift, {{0, p->bProbe}, {1, p->uWrap}});
     p->kWPhase = p->bind(wphase, {{0, p->bProbe}, {1, p->uWrap}, {2, p->bPh}});
     p->submitted();
@@ -1741,7 +2198,7 @@ void luc_dev_download_source_slice (int im, int is, float *s)
     const size_t nn = p->nn;
     std::vector<uint32_t> w(nn * 4);
     p->flush();
-    p->readOne(p->bSrcI, ((size_t) im * p->nslice + is) * nn * 16, nn * 16, w.data());
+    p->readOne(p->bSrcI, ((size_t) im * p->nplane + is) * nn * 16, nn * 16, w.data());
     const double inv = 1.0 / p->srcScale;
     for (size_t i = 0; i < nn; i++) {
         const uint64_t ur = ((uint64_t) w[4*i + 1] << 32) | (uint64_t) w[4*i];
@@ -1775,8 +2232,8 @@ void luc_dev_set_filter (int im, const float *sig)
 void luc_dev_set_slice_phases (const float *base, const float *base_dep)
 {
     Impl *p = gImpl;
-    memcpy(p->hBase.data(), base, p->nsrc() * 8);
-    memcpy(p->hBaseDep.data(), base_dep, p->nsrc() * 8);
+    memcpy(p->hBase.data(), base, p->nbase() * 8);
+    memcpy(p->hBaseDep.data(), base_dep, p->nbase() * 8);
     p->dirtyBase = true;
 }
 
@@ -1784,7 +2241,7 @@ void luc_dev_set_wake (const float *dg)
 {
     Impl *p = gImpl;
     if (p == nullptr) return;
-    for (int is = 0; is < p->nslice; is++) p->hBase[(p->nsrc() + is) * 2] = dg[is];
+    for (int is = 0; is < p->nslice; is++) p->hBase[(p->nbase() + is) * 2] = dg[is];
     p->dirtyBase = true;
 }
 
@@ -1799,7 +2256,10 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
                  "initialized for %d of %d", par->nfield, par->npol, p->nfield, p->npol);
         return refuse(reason, reason_len, msg);
     }
-    if (par->spectral != 0 || par->n_per > 1) return refuse(reason, reason_len, kCovers);
+    if ((par->spectral != 0) != p->spectral)
+        return refuse(reason, reason_len, par->spectral
+                      ? "the step asks for the spectral propagator and the device was not initialized for it"
+                      : "the device was initialized for the spectral propagator and the step does not ask for it");
     if (!gGpu.error.empty()) return refuse(reason, reason_len, "WebGPU error: " + gGpu.error);
 
     const uint32_t n = (uint32_t) p->np;
@@ -1839,7 +2299,9 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     P.npart = (uint32_t) p->npart;
     P.nslice = (uint32_t) p->nslice;
     P.first = (uint32_t) par->first;
-    P.nplane = (uint32_t) p->nslice;
+    P.nplane = (uint32_t) p->nplane;
+    P.n_per = (uint32_t) (par->n_per > 0 ? par->n_per : 1);
+    P.ntot = (uint32_t) p->ntot;
     P.n = n;
     P.ncret_lo = (uint32_t) (ncret & 0xffffffffu);
     P.ncret_hi = (uint32_t) (ncret >> 32);
@@ -1881,18 +2343,20 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     D.nslice = (uint32_t) p->nslice;
     D.first = (uint32_t) par->first;
     D.mutate = (uint32_t) par->mutate;
-    D.nplane = (uint32_t) p->nslice;
+    D.nplane = (uint32_t) p->nplane;
     D.n = n;
     D.nf = (uint32_t) par->nfield;
+    D.n_per = P.n_per;
 
-    // The field's planes are npol times nslice a member and the source's nslice.
-    FftPar fwd = {1.0f, 1.0f, 1.0f / dscale, 0.0f, (uint32_t) (p->npol * p->nslice), (uint32_t) p->npol,
-                  (uint32_t) p->nslice, 0, {S.pol[0], S.pol[1], S.pol[2], S.pol[3]}};
+    // The field's planes are npol times ntot a member and the source's nplane.
+    FftPar fwd = {1.0f, 1.0f, 1.0f / dscale, 0.0f, (uint32_t) (p->npol * p->ntot), (uint32_t) p->npol,
+                  (uint32_t) p->nplane, (uint32_t) p->ntot, {S.pol[0], S.pol[1], S.pol[2], S.pol[3]}};
     FftPar inv = fwd;
     inv.sgn = -1.0f;
     inv.scale = 1.0f / (float) nn;
     FftPar srcFwd = fwd, srcInv = inv;
-    srcFwd.ppm = srcInv.ppm = (uint32_t) p->nslice;
+    srcFwd.ppm = srcInv.ppm = (uint32_t) p->nplane;
+    srcFwd.ntot = srcInv.ntot = (uint32_t) p->nplane;
 
     // A write lands in queue order, after the steps already submitted and before this one.
     p->flush();
@@ -1908,6 +2372,14 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     wgpuQueueWriteBuffer(q, p->uInv, 0, &inv, sizeof(inv));
     wgpuQueueWriteBuffer(q, p->uSrcFwd, 0, &srcFwd, sizeof(srcFwd));
     wgpuQueueWriteBuffer(q, p->uSrcInv, 0, &srcInv, sizeof(srcInv));
+    if (p->spectral) {
+        // The kernel pass: between the forward transverse transform and the inverse, the
+        // pass along tau carries the kernel at k0 + kappa.
+        TauPar Q = p->tauPar();
+        Q.first = (uint32_t) par->first;
+        Q.transverse = 1;
+        wgpuQueueWriteBuffer(q, p->uTau, 0, &Q, sizeof(Q));
+    }
 
     const uint32_t groups = (n + 255u) / 256u;
     const uint32_t planes = (uint32_t) p->nplanes();
@@ -1935,7 +2407,12 @@ int luc_dev_step (const luc_dev_step_par *par, int64_t cret_ticks,
     // The solve, per plane: field = IFFT(FFT(field) expK_m) / N^2 + 2 pol_p src_m.
     dispatch(pass, p->kRowField, rowG, planes);
     dispatch(pass, p->kColField, colG, planes);
-    dispatch(pass, p->kRowMulField, rowG, planes);
+    if (p->spectral) {
+        dispatch(pass, p->kTau, (uint32_t) (nn / (size_t) p->tauB), (uint32_t) (p->nfield * p->npol));
+        dispatch(pass, p->kRowFieldInv, rowG, planes);
+    } else {
+        dispatch(pass, p->kRowMulField, rowG, planes);
+    }
     dispatch(pass, par->source_filter ? p->kColAdd : p->kColAddFix, colG, planes);
     wgpuComputePassEncoderEnd(pass);
     wgpuComputePassEncoderRelease(pass);
@@ -2028,13 +2505,13 @@ int luc_dev_unavg_step (const luc_dev_unavg_par *par, const float *fq, const flo
     P.mutate = (uint32_t) par->mutate;
     P.npol = (uint32_t) p->npol;
     P.field_general = (uint32_t) par->field_general;
-    P.pstride = (uint32_t) p->nslice;
+    P.pstride = (uint32_t) p->ntot;
     P.n = n;
 
     // The propagator pass maps a plane to its member by the planes a member carries. The
     // first pass needs no map: each plane takes its own source plane at its own index.
-    FftPar fwd = {1.0f, 1.0f, 1.0f / dscale, 0.0f, (uint32_t) (p->npol * p->nslice), (uint32_t) p->npol,
-                  (uint32_t) p->nslice, 0, {1.0f, 0.0f, 1.0f, 0.0f}};
+    FftPar fwd = {1.0f, 1.0f, 1.0f / dscale, 0.0f, (uint32_t) (p->npol * p->ntot), (uint32_t) p->npol,
+                  (uint32_t) p->nplane, (uint32_t) p->ntot, {1.0f, 0.0f, 1.0f, 0.0f}};
     FftPar inv = fwd;
     inv.sgn = -1.0f;
     inv.scale = 1.0f / (float) nn;
@@ -2074,10 +2551,21 @@ int luc_dev_unavg_step (const luc_dev_unavg_par *par, const float *fq, const flo
         dispatch(pass, p->kUSpont, (uint32_t) kSpontGroups, planes);
         // The slice's own source add and diffract:
         // field = IFFT(FFT(field + 2 src) exp(K2 dsub)) / N^2.
-        dispatch(pass, p->kRowAddFix, rowG, planes);
-        dispatch(pass, p->kColField, colG, planes);
-        dispatch(pass, p->kRowMulField, rowG, planes);
-        dispatch(pass, p->kColFieldInv, colG, planes);
+        // Under the spectral propagator the passes run on the window's planes of each
+        // polarization block alone, and the pad's wait for the remainder pass.
+        if (p->spectral) {
+            for (size_t k = 0; k < p->kBlock.size(); k += 4) {
+                dispatch(pass, p->kBlock[k], rowG, (uint32_t) p->nplane);
+                dispatch(pass, p->kBlock[k + 1], colG, (uint32_t) p->nplane);
+                dispatch(pass, p->kBlock[k + 2], rowG, (uint32_t) p->nplane);
+                dispatch(pass, p->kBlock[k + 3], colG, (uint32_t) p->nplane);
+            }
+        } else {
+            dispatch(pass, p->kRowAddFix, rowG, planes);
+            dispatch(pass, p->kColField, colG, planes);
+            dispatch(pass, p->kRowMulField, rowG, planes);
+            dispatch(pass, p->kColFieldInv, colG, planes);
+        }
         wgpuComputePassEncoderEnd(pass);
         wgpuComputePassEncoderRelease(pass);
         WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
@@ -2163,34 +2651,119 @@ int luc_dev_wrap_check (int64_t bucket_ticks)
 
 double luc_dev_seconds (void) { return (gImpl != nullptr) ? gImpl->busy : 0; }
 int64_t luc_dev_bytes (void) { return (gImpl != nullptr) ? gImpl->bytes : 0; }
-int luc_dev_tau_lines (void) { return 1; }
 
-// ---------------- what the backend does not carry ----------------
+// ---------------- the spectral propagator ----------------
 
-void luc_dev_set_tau_kernel (int im, const float *ax) { (void) im;  (void) ax; }
-void luc_dev_download_bank (int im, int ip, int slot, float *e) { (void) im;  (void) ip;  (void) slot;  (void) e; }
-void luc_dev_field_energy (int which, double *u_window, double *u_pad)
+int luc_dev_tau_lines (void) { return (gImpl != nullptr) ? gImpl->tauB : 1; }
+
+void luc_dev_set_tau_kernel (int im, const float *ax)
 {
-    (void) which;
-    *u_window = 0;
-    *u_pad = 0;
+    Impl *p = gImpl;
+    if (p == nullptr || !p->spectral) return;
+    const size_t n = (size_t) p->ngrid * p->ntot;
+    wgpuQueueWriteBuffer(gGpu.queue, p->bAxT, (size_t) im * n * 8, ax, n * 8);
 }
 
 int luc_dev_tau_slip (const luc_dev_slip_par *sp, char *reason, int reason_len)
 {
-    (void) sp;
-    return refuse(reason, reason_len, kCovers);
+    Impl *p = gImpl;
+    if (p == nullptr) return refuse(reason, reason_len, "device not initialized");
+    if (!p->spectral) return refuse(reason, reason_len, "the device was not initialized for the spectral propagator");
+    if (sp->slot < 0 || sp->slot >= LUC_DEV_BANK_SLOTS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "bank slot %d is outside the %d the device holds", sp->slot, LUC_DEV_BANK_SLOTS);
+        return refuse(reason, reason_len, msg);
+    }
+    TauPar Q = p->tauPar();
+    Q.s_a = (float) sp->s_a;
+    Q.s_b = (float) sp->s_b;
+    Q.n_cross = (uint32_t) (sp->n_cross > 0 ? 1 : 0);
+    Q.slot = (uint32_t) sp->slot;
+    Q.sponge = (uint32_t) (p->nsponge > 0 ? 1 : 0);
+    p->flush();
+    wgpuQueueWriteBuffer(gGpu.queue, p->uTau, 0, &Q, sizeof(Q));
+    p->submit([&](WGPUComputePassEncoder pass) {
+        dispatch(pass, p->kTau, (uint32_t) (p->nn / (size_t) p->tauB), (uint32_t) (p->nfield * p->npol));
+    });
+    return 0;
 }
+
+void luc_dev_download_bank (int im, int ip, int slot, float *e)
+{
+    Impl *p = gImpl;
+    if (p == nullptr || p->bBank == nullptr) return;
+    const size_t blk = ((size_t) im * p->npol + ip) * LUC_DEV_BANK_SLOTS + (size_t) slot;
+    p->readOne(p->bBank, blk * p->nn * 8, p->nn * 8, e);
+}
+
 int luc_dev_unavg_remainder (int first, char *reason, int reason_len)
 {
-    (void) first;
-    return refuse(reason, reason_len, kCovers);
+    Impl *p = gImpl;
+    if (p == nullptr) return refuse(reason, reason_len, "device not initialized");
+    if (!p->spectral) return refuse(reason, reason_len, "no transform along tau was planned for this run");
+    const size_t nn = p->nn;
+    FftPar fwd = {1.0f, 1.0f, 1.0f, 0.0f, (uint32_t) (p->npol * p->ntot), (uint32_t) p->npol,
+                  (uint32_t) p->nplane, (uint32_t) p->ntot, {1.0f, 0.0f, 1.0f, 0.0f}};
+    FftPar inv = fwd;
+    inv.sgn = -1.0f;
+    inv.scale = 1.0f / (float) nn;
+    TauPar Q = p->tauPar();
+    Q.first = (uint32_t) first;
+    Q.transverse = 1;
+    p->flush();
+    wgpuQueueWriteBuffer(gGpu.queue, p->uFwd, 0, &fwd, sizeof(fwd));
+    wgpuQueueWriteBuffer(gGpu.queue, p->uInv, 0, &inv, sizeof(inv));
+    wgpuQueueWriteBuffer(gGpu.queue, p->uTau, 0, &Q, sizeof(Q));
+    const uint32_t planes = (uint32_t) p->nplanes();
+    const uint32_t rowG = (uint32_t) (p->ngrid / p->rowsPerTG);
+    const uint32_t colG = (uint32_t) (p->ngrid / p->colsPerTG);
+    // The forward transverse transform of every plane, the pass along tau with the
+    // remainder's factors, and the inverse transverse transform with nothing added.
+    p->submit([&](WGPUComputePassEncoder pass) {
+        dispatch(pass, p->kRowField, rowG, planes);
+        dispatch(pass, p->kColField, colG, planes);
+        dispatch(pass, p->kTau, (uint32_t) (nn / (size_t) p->tauB), (uint32_t) (p->nfield * p->npol));
+        dispatch(pass, p->kRowFieldInv, rowG, planes);
+        dispatch(pass, p->kColFieldInv, colG, planes);
+    });
+    return 0;
 }
+
 int luc_dev_field_energy_mark (int which, char *reason, int reason_len)
 {
-    (void) which;
-    return refuse(reason, reason_len, kCovers);
+    Impl *p = gImpl;
+    if (p == nullptr || p->bUE == nullptr) return refuse(reason, reason_len, "no energy slots were allocated for this run");
+    if (which < 0 || which > 1) return refuse(reason, reason_len, "the energy mark is 0 or 1");
+    const uint32_t planes = (uint32_t) p->nplanes();
+    const EnergyPar E = {(uint32_t) p->nn, (uint32_t) kSpontGroups, (uint32_t) which * planes * kSpontGroups, 0};
+    p->flush();
+    wgpuQueueWriteBuffer(gGpu.queue, p->uUE, 0, &E, sizeof(E));
+    const bool was = p->stale;
+    p->submit([&](WGPUComputePassEncoder pass) { dispatch(pass, p->kUE, (uint32_t) kSpontGroups, planes); });
+    p->stale = was;   // the mark reads the field and changes nothing the host copies
+    return 0;
 }
+
+void luc_dev_field_energy (int which, double *u_window, double *u_pad)
+{
+    Impl *p = gImpl;
+    *u_window = 0;
+    *u_pad = 0;
+    if (p == nullptr || p->bUE == nullptr || which < 0 || which > 1) return;
+    const size_t planes = p->nplanes();
+    std::vector<float> a(planes * kSpontGroups);
+    p->readOne(p->bUE, (size_t) which * planes * kSpontGroups * 4, a.size() * 4, a.data());
+    // FP64 over the partials in index order, the window's planes and the pad's apart.
+    for (size_t j = 0; j < planes; j++) {
+        double tot = 0;
+        for (int g = 0; g < kSpontGroups; g++) tot += (double) a[j * kSpontGroups + g];
+        if ((int) (j % (size_t) p->ntot) < p->nplane) *u_window += tot;
+        else *u_pad += tot;
+    }
+}
+
+// ---------------- what the backend does not carry ----------------
+
 int luc_dev_timing (int on, char *reason, int reason_len)
 {
     if (on == 0) return 0;

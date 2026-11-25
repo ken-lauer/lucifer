@@ -1914,7 +1914,7 @@ def undulator_spectrum(args, wd, exe):
     global FAILED
     import check_undulator_spectrum as us
     (wd / "und_flash1.bmad").write_bytes((pathlib.Path(args.latdir) / "und_flash1.bmad").read_bytes())
-    if not us.on_device(exe, wd):
+    if not us.on_device(exe, wd, args.device):
         FAILED = True
 
 

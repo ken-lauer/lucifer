@@ -97,10 +97,10 @@ inference from its size, not something isolated.
 An input file asks for it as `run.device = "webgpu"`. A build carries one backend, and
 `lucifer --version` names it. Asking a build for the other one is refused by name.
 
-It carries the averaged step and the unaveraged mode under the slices propagator: the
-field set (harmonic members, or two polarization planes), the chamber wake, the source
-filter, slippage and slice migration. It refuses, with a reason: the spectral propagator
-and per-pass timing.
+It carries what the Metal backend does except per-pass timing, which it refuses: the
+averaged step and the unaveraged mode, the field set (harmonic members, or two
+polarization planes), the chamber wake, the source filter, slippage, slice migration
+and the spectral propagator.
 
 ### What was measured (2026-11-25, Apple M2 Max, Chrome 158)
 
@@ -121,24 +121,20 @@ where Metal's is 1.3. The WGSL translates to the same Metal source line for line
 difference is in how Dawn compiles it, which WGSL gives no switch for. The cause was not
 isolated further.
 
-**The device checks pass as far as the backend goes.** `tests/scripts/check_device.py
---device webgpu` against the native build passes 203 checks and fails one, inside the
-ceilings recorded for Metal: the steady and the time-dependent lockstep levels, the
-transverse rows among them at 3.3e-7 to 4.9e-7 under a ceiling of 1.0e-6, the read-only
-proof, the mutation, the freerun and production exit power (4.0e-4 against a band of
-1.6e-3), the refusals, harmonics 1 and 3, two polarization planes, slice migration, two
-runs agreeing bit for bit, the deposit's accuracy and quantum, and the unaveraged mode
-with its ledger. It stops at the spectral propagator, which the backend refuses, so the
-script's chamber-wake part after it is not reached.
+**The device checks pass.** `tests/scripts/check_device.py --device webgpu` against the
+native build runs to its end and passes 301 of its 302 checks, inside the ceilings
+recorded for Metal: the lockstep levels, steady and time dependent, with the transverse
+rows at 3.3e-7 to 4.9e-7 under a ceiling of 1.0e-6, the read-only proof, the mutations,
+the freerun and production exit power (4.0e-4 against a band of 1.6e-3), the refusals,
+the field set, slice migration, two runs agreeing bit for bit, the deposit's quantum, the
+unaveraged mode and its ledger, the spectral propagator with its bank, the chamber wake
+and the undulator spectrum.
 
 The one failure is `deposit accuracy, charge in few cells`, 8.9e-6 against the float
 deposit's recorded 6.89e-6. The Metal backend fails the same check on this machine, at
-7.6e-6, and one more (`the source row with the quantum 24 bits coarser`, 1.0013x against
-1.001x), on this branch and on `main` at c6e9ded alike, 300 of 302. Those two references
-were recorded on another machine.
-
-The chamber wake was checked by hand instead, on `examples/sase_wake`: the power along
-the line is within 6.7e-4 of the CPU run's on WebGPU and 1.8e-3 on Metal.
+7.6e-6, and one more that WebGPU passes (`the source row with the quantum 24 bits
+coarser`, 1.0013x against 1.001x), on this branch and on `main` at c6e9ded alike, 300 of
+302. Those two references were recorded on another machine.
 
 **Free running**, the exit power of `steady_state` against the CPU run: Metal -4.6e-4,
 WebGPU +2.9e-3, and worst along the line 3.0e-3 and 5.3e-3. On the two SASE windows
@@ -149,7 +145,7 @@ below the exit power and pulse energy agree with Metal's to the four digits prin
 | input file | CPU, 12 threads | CPU, 1 thread | Metal | WebGPU, native | wasm CPU, Chrome | WebGPU, Chrome |
 |---|---|---|---|---|---|---|
 | `examples/steady_state` (1 slice, 8192) | 4.1 | 3.9 | 1.8 | 2.1 | 6.9 | 2.6 |
-| `tests/perf/sase_24x4096.toml` | 0.90 | 4.7 | 0.28 | 0.29 | 9.7 | 0.77 |
+| `tests/perf/sase_24x4096.toml` | 0.90 | 4.7 | 0.28 | 0.39 | 9.7 | 0.77 |
 | `tests/perf/sase_96x8192.toml` | 3.8 | 25.6 | 0.47 | 0.56 | 47.5 | 1.4 |
 
 The native figures are the best of three and the Chrome figures one run each, which
@@ -181,6 +177,14 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
   and a uniform's value changes between submissions, so an unaveraged record step is one
   submission a substep and not one in all. `examples/unaveraged` in Chrome walks in
   0.85 s, against 6.9 s on one WebAssembly thread.
+- **No templates.** Metal's pass along tau is a template over the radix and size of each
+  stage of a transform planned at init. Here the backend writes each stage as its own
+  WGSL function when the run shape is known (`tauStages`).
+- **No precise cosine and sine.** The spectral propagator's ramp rotates every mode of
+  every slip pass, and a rotator a few ulp off the unit circle shows in the bank's
+  ledger as energy: the escaped energy stood 1.7e-6 from the CPU's, against a bound of
+  1.2e-6 and Metal's 4.4e-7. One Newton step back to unit length brings it to 6.6e-7.
+  The transverse map's 3 ulp is probably the same cause, and was not treated.
 - **JSPI through Fortran.** Tested before the backend existed: a run suspended 1105
   times from inside `take_stats_record` and finished with the same output. It adds
   nothing measurable to the module's size.
@@ -190,15 +194,14 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
 Go. The two criteria were a lockstep divergence in Metal's range and a browser step
 clearly faster than one WebAssembly thread at grid 256: the first holds for every
 quantity but the transverse map, which is within a factor of three, and the second
-holds by 13 to 34 times on the SASE windows.
+holds by 13 to 34 times on the SASE windows. The backend has since been carried to the
+whole of the device seam but per-pass timing.
 
-What is left for a full backend is the spectral propagator: `lucifer_metal.mm`'s pass
-along tau with its bank and sponge, the remainder pass of the unaveraged mode under it,
-and the field-energy reduction of that mode's ledger. It needs no WebGPU feature the
-backend does not already use.
-The pass along tau is the one with a limit to watch: its transform lives in workgroup
-storage, so a device at the default 16384 bytes carries half the planes along tau that
-Metal does.
+What is left: per-pass timing (WebGPU has timestamp queries, as an optional feature), and
+a look at the pass along tau on a device with the default 16384 bytes of workgroup
+storage, where it carries half the planes along tau that it does here. A run under the
+spectral propagator in Chrome was tried once (`examples/sase` with `field.propagator =
+"spectral"`, 73 s on WebGPU) and not compared with anything.
 
 Not done: no timing was taken with timestamp queries, so `device step` in the printout
 is wall time between a submit and its wait.
