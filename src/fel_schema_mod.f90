@@ -191,8 +191,8 @@ call add ('run', 'fp32_check', key_string$, '', 'fp32 check', &
 call add ('run', 'fp32_mutate', key_logical$, '', 'fp32 mutate', &
       'The FP32 check''s self-test: coarsen the residual.')
 call add ('run', 'device', key_string$, '', 'device', &
-      'The device backend: off, or metal on a build that carries it.', &
-      allowed = [character(16) :: '', 'off', 'metal'])
+      'The device backend: off, or metal or webgpu on a build that carries it.', &
+      allowed = [character(16) :: '', 'off', 'metal', 'webgpu'])
 call add ('run', 'device_timing', key_logical$, '', 'device timing', &
       'Per-pass device timing, one compute encoder a pass. Slows the run.')
 call add ('run', 'device_dep_mutate', key_int$, '', 'deposit mutate', &

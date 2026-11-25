@@ -10,6 +10,17 @@ Development history of Lucifer, newest first. Until 2026-10-21 Lucifer was devel
 the `lucifer-dev` branch of a fork of `bmad-sim/bmad-ecosystem`, which stays as the record
 of that history. The entries before that date describe that branch.
 
+- 2026-11-25 Added: a WebAssembly build and a WebGPU device backend, both experimental. `wasm/`
+  compiles Lucifer and Bmad for a browser or node on one thread, with a web page that runs an
+  input file and plots its records as they are taken, and its stats files agree with a native run
+  to between 8e-13 and 1.3e-5 on four examples. `run.device = "webgpu"` asks for the new backend
+  (`src/device/lucifer_webgpu.cpp`), which a native build carries in place of Metal when configured
+  with `LUCIFER_DAWN_ROOT` and the WebAssembly build carries in a browser. It runs the averaged
+  step with one field member, one polarization and the slices propagator and refuses the rest.
+  Its lockstep levels are the Metal backend's except in the transverse map, about 3 ulp against
+  1.3. `lucifer --version` now names the backend a build carries, `metal`, `webgpu` or none, and a
+  build asked for the other one refuses by name. The device seam gained `luc_dev_backend` for
+  that. Measurements and limits are in `wasm/README.md`.
 - 2026-11-24 Fixed: a time-dependent run whose integration step slipped the field by more than one
   slice started from noise that was too strong by that number, and nothing said so. `track_fel_line`
   couples a plane of the field to the slices beneath it for a step and then moves the field by the

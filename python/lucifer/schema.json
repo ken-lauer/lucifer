@@ -50,7 +50,7 @@
         "record_environment": {"type": "boolean", "default": false, "description": "Record the login name and the working directory in meta/. Off, since a stats file travels."},
         "fp32_check": {"type": "string", "default": "off", "enum": ["", "off", "lockstep", "freerun"], "description": "The FP32 lockstep check: off, lockstep or freerun. For checks only."},
         "fp32_mutate": {"type": "boolean", "default": false, "description": "The FP32 check's self-test: coarsen the residual."},
-        "device": {"type": "string", "default": "off", "enum": ["", "off", "metal"], "description": "The device backend: off, or metal on a build that carries it."},
+        "device": {"type": "string", "default": "off", "enum": ["", "off", "metal", "webgpu"], "description": "The device backend: off, or metal or webgpu on a build that carries it."},
         "device_timing": {"type": "boolean", "default": false, "description": "Per-pass device timing, one compute encoder a pass. Slows the run."},
         "device_dep_mutate": {"type": "integer", "default": 0, "description": "Shift the device deposit's fixed-point scale, in bits. A check instrument."},
         "device_wake_mutate": {"type": "boolean", "default": false, "description": "Enlarge the device's chamber-wake decrement by 2^-4. A check instrument."},

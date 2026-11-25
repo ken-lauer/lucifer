@@ -224,7 +224,7 @@ type fel_global_struct
   character(16) :: fp32_check = 'off'
   logical :: fp32_mutate = .false.     ! The check's self-test: coarsen the residual.
   ! The device backend (fel_device_mod): 'off', or 'metal' for the Apple Silicon backend
-  ! on a build that carries it. Alone, it runs the averaged FEL step resident on the
+  ! or 'webgpu' for the WebGPU one, on a build that carries it. Alone, it runs the averaged FEL step resident on the
   ! device. With fp32_check set, the device takes the lockstep twin's role and the FP64
   ! run is untouched. Anything the backend does not cover is refused at setup or first
   ! use. It is never run on the CPU instead.

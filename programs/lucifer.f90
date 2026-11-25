@@ -79,6 +79,7 @@ character(400) :: progress = ''
 character(400), allocatable :: overrides(:)
 character(256) dev_reason
 character(64) dev_name
+character(16) dev_backend
 character(*), parameter :: r_name = 'lucifer'
 
 !
@@ -175,9 +176,9 @@ endif
 if (param_file == '--version') then
   call out_io (s_blank$, r_name, 'Lucifer version ' // lucifer_version$)
   call out_io (s_blank$, r_name, 'Bmad version ' // bmad_version_date)
-  call fel_device_query (dev_usable, dev_name, dev_reason)
+  call fel_device_query (dev_usable, dev_name, dev_reason, dev_backend)
   if (dev_usable) then
-    call out_io (s_blank$, r_name, 'Device backend: metal, on ' // trim(dev_name))
+    call out_io (s_blank$, r_name, 'Device backend: ' // trim(dev_backend) // ', on ' // trim(dev_name))
   else
     call out_io (s_blank$, r_name, 'Device backend: none. ' // trim(dev_reason))
   endif

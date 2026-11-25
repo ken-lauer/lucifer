@@ -269,6 +269,12 @@ interface
     integer(c_int) ok
   end function
 
+  subroutine luc_dev_backend (kind, kind_len) bind(c, name = 'luc_dev_backend')
+    import c_char, c_int
+    character(kind=c_char) :: kind(*)
+    integer(c_int), value :: kind_len
+  end subroutine
+
   function luc_dev_init (nslice, npart, ngrid, nfield, npol, nplane, nfree, nsponge, spectral, &
                          reason, reason_len) bind(c, name = 'luc_dev_init') result (ierr)
     import c_char, c_int
@@ -488,12 +494,12 @@ contains
 !------------------------------------------------------------------------------
 !------------------------------------------------------------------------------
 !+
-! Subroutine fel_device_query (usable, device, reason)
+! Subroutine fel_device_query (usable, device, reason, backend)
 !
 ! Routine to report what device backend this build carries, without arming anything.
 ! luc_dev_available is the one call a stub build answers. It allocates nothing, so this
 ! routine is safe in every build. The usage banner reports its answer, and a caller reads
-! it to decide whether to ask for device = "metal".
+! it to decide whether to ask for a device, and by which name.
 !
 ! Two things make a backend unusable. A build compiled against the stub carries none.
 ! A build carrying the Metal backend can still run on a machine with no Metal device or
@@ -508,16 +514,19 @@ contains
 ! to the run.
 !
 ! Output:
-!   usable -- logical: True if device = "metal" would be accepted here.
-!   device -- character(*): The device's own name, or 'none' when there is no backend.
-!   reason -- character(*): Why it is unusable. Blank when usable is True.
+!   usable  -- logical: True if run.device = backend would be accepted here.
+!   device  -- character(*): The device's own name, or 'none' when there is no backend.
+!   reason  -- character(*): Why it is unusable. Blank when usable is True.
+!   backend -- character(*), optional: The backend the build carries, as run.device
+!                names it: 'metal', 'webgpu', or 'none' for the stub.
 !-
 
-subroutine fel_device_query (usable, device, reason)
+subroutine fel_device_query (usable, device, reason, backend)
 
 logical usable
 character(*) device, reason
-character(kind=c_char) c_name(64), c_reason(256)
+character(*), optional :: backend
+character(kind=c_char) c_name(64), c_reason(256), c_kind(16)
 logical flag_was(size(ieee_usual))
 
 !
@@ -529,6 +538,10 @@ call ieee_set_flag (ieee_usual, flag_was)
 call from_c (c_name, device)
 call from_c (c_reason, reason)
 if (usable) reason = ''
+if (present(backend)) then
+  call luc_dev_backend (c_kind, 16)
+  call from_c (c_kind, backend)
+endif
 
 end subroutine fel_device_query
 
@@ -571,9 +584,9 @@ end subroutine from_c
 ! Subroutine fel_device_setup (dev, device_req, beam, ngrid, sample, harm, npol, nplane, nfree,
 !                                          nsponge, spectral, fp32_iu, timing, dep_mutate, err_flag)
 !
-! Routine to arm the device from the input knob. '' or 'off' leaves it dark. 'metal' asks
-! for the one backend this tree knows. A build without it (the stub) refuses with the
-! stub's own reason. device_req is one of run.device's names, which the key table
+! Routine to arm the device from the input knob. '' or 'off' leaves it dark. 'metal' and
+! 'webgpu' each ask for that backend. A build carries one, so a build without any (the
+! stub) refuses with the stub's own reason and a build with the other refuses by name. device_req is one of run.device's names, which the key table
 ! (fel_schema_mod) refuses any other of as the input file is read, and which fel_setup_mod's
 ! fel_device_known checks before this is called.
 !
@@ -622,6 +635,7 @@ logical spectral, timing, err_flag
 character(kind=c_char) c_reason(256)
 character(256) reason
 character(64) name
+character(16) backend
 integer is, np, ierr, ip
 real(rp) p0_mc_l, gam_min, gam_p
 integer(c_int64_t) bucket
@@ -635,12 +649,18 @@ err_flag = .false.
 select case (device_req)
 case ('', 'off')
   return
-case ('metal')
+case ('metal', 'webgpu')
 end select
 
-call fel_device_query (usable, name, reason)
+call fel_device_query (usable, name, reason, backend)
 if (.not. usable) then
-  call out_io (s_error$, r_name, 'DEVICE = "metal" REFUSED: ' // trim(reason) // '.')
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" REFUSED: ' // trim(reason) // '.')
+  err_flag = .true.
+  return
+endif
+if (device_req /= backend) then
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" REFUSED: this build carries the ' // &
+               trim(backend) // ' backend.')
   err_flag = .true.
   return
 endif
@@ -654,7 +674,7 @@ do is = 1, size(beam%slice)
   np = max(np, beam%slice(is)%n)
 enddo
 if (np == 0) then
-  call out_io (s_error$, r_name, 'DEVICE = "metal" WITH NO PARTICLES.')
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" WITH NO PARTICLES.')
   err_flag = .true.
   return
 endif
@@ -672,7 +692,7 @@ ierr = luc_dev_init(size(beam%slice), np, ngrid, dev%nfield, npol, nplane, dev%n
                     merge(1_c_int, 0_c_int, spectral), c_reason, 256)
 if (ierr /= 0) then
   call from_c (c_reason, reason)
-  call out_io (s_error$, r_name, 'DEVICE = "metal" REFUSED: ' // trim(reason) // '.')
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" REFUSED: ' // trim(reason) // '.')
   err_flag = .true.
   return
 endif
@@ -705,7 +725,7 @@ endif
 ! future path that reached here another way would be caught.
 
 if (sample < 1) then
-  call out_io (s_error$, r_name, 'DEVICE = "metal" HAS A SLICE SPACING OF \i0\ WAVELENGTHS.', &
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" HAS A SLICE SPACING OF \i0\ WAVELENGTHS.', &
                'PLEASE REPORT THIS!', i_array = [sample])
   err_flag = .true.
   return
@@ -747,7 +767,7 @@ do is = 1, size(beam%slice)
 enddo
 
 if (gam_min <= 0) then
-  call out_io (s_error$, r_name, 'DEVICE = "metal" LOADED A PARTICLE AT A NON-POSITIVE GAMMA.', &
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" LOADED A PARTICLE AT A NON-POSITIVE GAMMA.', &
                'PLEASE REPORT THIS!')
   err_flag = .true.
   return
@@ -756,7 +776,7 @@ dev%dep_mutate = dep_mutate
 dev%dep_gam_floor = gam_min / fel_dev_gamma_floor$
 dev%dep_qbound = dev%dep_qbound * fel_dev_gamma_floor$ / gam_min
 if (dev%dep_qbound <= 0) then
-  call out_io (s_error$, r_name, 'DEVICE = "metal" LOADED NO CHARGE, SO THE DEPOSIT SCALE ' // &
+  call out_io (s_error$, r_name, 'DEVICE = "' // trim(device_req) // '" LOADED NO CHARGE, SO THE DEPOSIT SCALE ' // &
                'CANNOT BE BOUNDED.', 'PLEASE REPORT THIS!')
   err_flag = .true.
   return

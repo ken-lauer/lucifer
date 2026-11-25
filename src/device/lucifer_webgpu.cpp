@@ -695,7 +695,6 @@ struct Gpu {
             if (name.empty()) name = str(info.vendor) + " " + str(info.architecture);
             wgpuAdapterInfoFreeMembers(info);
         }
-        name = "WebGPU, " + name;
 
         // The limits the kernels lean on are raised to what the adapter offers: the
         // transform's exchange lives in workgroup storage, and the record is one buffer.
@@ -1013,6 +1012,20 @@ bool pickFFTShape (int ng, int &lanes, int &regs, int &rows, int &cols)
     }
 }
 
+// Ties go to the larger grid, as in lucifer_metal.mm: dropping resolution silently is
+// the worse surprise.
+int nearestSupported (int ng)
+{
+    static const int sizes[] = {64, 128, 256, 512, 1024};
+    int best = sizes[0];
+    double bd = 1e300;
+    for (int size : sizes) {
+        const double d = std::fabs(std::log((double) size) - std::log((double) (ng > 0 ? ng : 1)));
+        if (d <= bd) { bd = d;  best = size; }
+    }
+    return best;
+}
+
 int refuse (char *reason, int reason_len, const std::string &why)
 {
     put_str(reason, reason_len, why);
@@ -1045,6 +1058,8 @@ int luc_dev_available (char *name, int name_len, char *reason, int reason_len)
     return 1;
 }
 
+void luc_dev_backend (char *kind, int kind_len) { put_str(kind, kind_len, "webgpu"); }
+
 int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
                   int nplane, int nfree, int nsponge, int spectral,
                   char *reason, int reason_len)
@@ -1063,7 +1078,8 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     if (!pickFFTShape(ngrid, p->lanes, p->regs, p->rowsPerTG, p->colsPerTG)) {
         char msg[256];
         snprintf(msg, sizeof(msg), "grid_n_pts = %d is not supported by the WebGPU field solver, "
-                 "which handles powers of two from 64 to 1024", ngrid);
+                 "which handles powers of two from 64 to 1024; the nearest supported size is %d",
+                 ngrid, nearestSupported(ngrid));
         delete p;
         return refuse(reason, reason_len, msg);
     }

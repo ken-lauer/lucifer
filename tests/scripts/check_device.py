@@ -368,7 +368,10 @@ def main():
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--latdir", required=True, help="tests/bmad, for crossed_probe.bmad")
     ap.add_argument("--genesis", required=True)
+    ap.add_argument("--device", default="metal", help="the backend's name in run.device")
     args = ap.parse_args()
+    global DEV
+    DEV = f'  run.device = "{args.device}"\n'
     wd = pathlib.Path(args.workdir)
     exe = pathlib.Path(args.exe).resolve()
 

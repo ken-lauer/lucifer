@@ -95,8 +95,8 @@ class Run:
     """The FP32 lockstep check: off, lockstep or freerun. For checks only."""
     fp32_mutate: bool = False
     """The FP32 check's self-test: coarsen the residual."""
-    device: Literal['', 'off', 'metal'] = 'off'
-    """The device backend: off, or metal on a build that carries it."""
+    device: Literal['', 'off', 'metal', 'webgpu'] = 'off'
+    """The device backend: off, or metal or webgpu on a build that carries it."""
     device_timing: bool = False
     """Per-pass device timing, one compute encoder a pass. Slows the run."""
     device_dep_mutate: int = 0

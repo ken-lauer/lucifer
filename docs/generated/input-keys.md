@@ -54,7 +54,7 @@
 | `record_environment` | true/false | false |  |  | Record the login name and the working directory in meta/. Off, since a stats file travels. |
 | `fp32_check` | string | `"off"` |  | `""`, `"off"`, `"lockstep"`, `"freerun"` | The FP32 lockstep check: off, lockstep or freerun. For checks only. |
 | `fp32_mutate` | true/false | false |  |  | The FP32 check's self-test: coarsen the residual. |
-| `device` | string | `"off"` |  | `""`, `"off"`, `"metal"` | The device backend: off, or metal on a build that carries it. |
+| `device` | string | `"off"` |  | `""`, `"off"`, `"metal"`, `"webgpu"` | The device backend: off, or metal or webgpu on a build that carries it. |
 | `device_timing` | true/false | false |  |  | Per-pass device timing, one compute encoder a pass. Slows the run. |
 | `device_dep_mutate` | integer | `0` |  |  | Shift the device deposit's fixed-point scale, in bits. A check instrument. |
 | `device_wake_mutate` | true/false | false |  |  | Enlarge the device's chamber-wake decrement by 2^-4. A check instrument. |

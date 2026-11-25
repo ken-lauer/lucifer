@@ -94,11 +94,8 @@ inference from its size, not something isolated.
   JSPI. The seam is synchronous and a WebGPU readback is not, so a wait on the device
   suspends the whole WebAssembly stack, Fortran frames included.
 
-An input file asks for it as `run.device = "metal"`. That is the one device name the
-input schema has, and a build answers to it with the backend it carries. Adding
-`"webgpu"` as a name means regenerating the files made from the schema
-(`python/lucifer/schema.json`, `models.py`, `docs/generated/input-keys.md`), which is
-left for when the backend is adopted.
+An input file asks for it as `run.device = "webgpu"`. A build carries one backend, and
+`lucifer --version` names it. Asking a build for the other one is refused by name.
 
 It carries the averaged step with one field member, one polarization and the slices
 propagator, with or without the source filter and with slippage. It refuses, with a
@@ -124,6 +121,14 @@ where Metal's is 1.3. The WGSL translates to the same Metal source line for line
 difference is in how Dawn compiles it, which WGSL gives no switch for. The cause was not
 isolated further.
 
+**The device checks pass as far as the backend goes.** `tests/scripts/check_device.py
+--device webgpu` against the native build holds every row it reaches inside the
+ceilings recorded for Metal, 35 checks: the steady and the time-dependent lockstep
+levels, the transverse rows among them at 3.3e-7 to 4.9e-7 under a ceiling of 1.0e-6,
+the read-only proof, the mutation, the freerun and production exit power (4.0e-4 against
+a band of 1.6e-3) and the refusals. It stops at its seventh part, the field set, which
+the backend refuses.
+
 **Free running**, the exit power of `steady_state` against the CPU run: Metal -4.6e-4,
 WebGPU +2.9e-3, and worst along the line 3.0e-3 and 5.3e-3. On the two SASE windows
 below the exit power and pulse energy agree with Metal's to the four digits printed.
@@ -132,13 +137,12 @@ below the exit power and pulse energy agree with Metal's to the four digits prin
 
 | input file | CPU, 12 threads | CPU, 1 thread | Metal | WebGPU, native | wasm CPU, Chrome | WebGPU, Chrome |
 |---|---|---|---|---|---|---|
-| `examples/steady_state` (1 slice, 8192) | 4.1 | 3.9 | 1.8 | 2.1 | 6.9 | 2.5 |
-| `tests/perf/sase_24x4096.toml` | 0.90 | 4.7 | 0.28 | 0.29 | 9.6 | 0.64 |
-| `tests/perf/sase_96x8192.toml` | 3.8 | 25.6 | 0.47 | 0.56 | 47.5 | 1.6 |
+| `examples/steady_state` (1 slice, 8192) | 4.1 | 3.9 | 1.8 | 2.1 | 6.9 | 2.6 |
+| `tests/perf/sase_24x4096.toml` | 0.90 | 4.7 | 0.28 | 0.29 | 9.7 | 0.77 |
+| `tests/perf/sase_96x8192.toml` | 3.8 | 25.6 | 0.47 | 0.56 | 47.5 | 1.4 |
 
-The last row's two Chrome columns were taken before the Bmad change under Limits, above,
-with the module linked at a 256 MB stack. The native figures are the best of three and
-the Chrome figures one run each.
+The native figures are the best of three and the Chrome figures one run each, which
+moves a sub-second walk by a tenth of a second or so between runs.
 
 **What WebGPU needed from the device.** Chrome on this machine offers 32768 bytes of
 workgroup storage (the default limit is 16384, and the Metal shape of the column pass at
@@ -166,7 +170,7 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
 Go. The two criteria were a lockstep divergence in Metal's range and a browser step
 clearly faster than one WebAssembly thread at grid 256: the first holds for every
 quantity but the transverse map, which is within a factor of three, and the second
-holds by 15 to 30 times on the SASE windows.
+holds by 13 to 34 times on the SASE windows.
 
 What is left for a full backend is the rest of `lucifer_metal.mm`: the field set
 (harmonics and the second polarization, which add loops and one uniform array to the
@@ -177,6 +181,5 @@ The pass along tau is the one with a limit to watch: its transform lives in work
 storage, so a device at the default 16384 bytes carries half the planes along tau that
 Metal does.
 
-Not done: `tests/scripts/check_device.py` was not run against this backend, and no
-timing was taken with timestamp queries, so `device step` in the printout is wall time
-between a submit and its wait.
+Not done: no timing was taken with timestamp queries, so `device step` in the printout
+is wall time between a submit and its wait.

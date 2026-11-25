@@ -183,12 +183,10 @@ function run() {
   };
   // An argument after the input file sets one key of it. The program takes its options
   // first, so the worker puts the input file after them and the override goes last.
-  // "metal" is the one device name the input schema has, and a build answers to it with
-  // the backend it carries, which here is WebGPU.
   const gpu = deviceSelect.value === "webgpu";
   worker.postMessage({
     files, cwd: example.cwd, input: example.input, gpu,
-    args: ["--progress", "none"], overrides: gpu ? ["run.device=metal"] : [],
+    args: ["--progress", "none"], overrides: gpu ? ["run.device=webgpu"] : [],
   });
 }
 

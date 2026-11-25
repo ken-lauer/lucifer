@@ -151,6 +151,11 @@ typedef struct {
  * missing. Safe to call on any machine; allocates nothing. */
 int luc_dev_available (char *name, int name_len, char *reason, int reason_len);
 
+/* The backend this build carries, as run.device names it: "metal", "webgpu", or "none"
+ * for the stub. A property of the build, whatever machine it runs on, so an input file
+ * that names another backend is refused by name. Safe to call on any machine. */
+void luc_dev_backend (char *kind, int kind_len);
+
 /* Allocate the resident buffers and compile the kernels for this run shape: nslice
  * slices of npart particles, and a field set of nfield members with npol planes
  * each on one ngrid grid, each plane set nplane planes of the window along tau and,

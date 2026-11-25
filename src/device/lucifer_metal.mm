@@ -1667,6 +1667,8 @@ int luc_dev_available (char *name, int name_len, char *reason, int reason_len)
     }
 }
 
+void luc_dev_backend (char *kind, int kind_len) { put_str(kind, kind_len, "metal"); }
+
 int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
                   int nplane, int nfree, int nsponge, int spectral,
                   char *reason, int reason_len)
