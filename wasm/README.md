@@ -210,6 +210,14 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
   The printout's device line then says the waits are kicked. It is decided by the
   timing and not by the browser's name. `wasm/test/webgpu_roundtrip.html` measures the
   same thing with no Lucifer in it, opened from disk in any browser.
+- **Zeroed workgroup storage.** WebGPU has a workgroup's storage zeroed before its
+  kernel runs, and Firefox does that from one thread while the rest wait. The transform's
+  exchange lives there, 32 KB a workgroup at grid 256 in the Metal backend's blocking,
+  and in Firefox the zeroing cost about a hundred times the transform: 0.67 s a step on
+  a 96-plane window. With one line a workgroup it is 0.09 s. Chrome is a little faster
+  the other way, so the backend times the forward passes in both blockings when it
+  starts and keeps the faster, saying so in the printout when that is one line. The
+  lines are grouped differently and transformed alike, so the result is the same.
 - **JSPI through Fortran.** Tested before the backend existed: a run suspended 1105
   times from inside `take_stats_record` and finished with the same output. It adds
   nothing measurable to the module's size.

@@ -2051,22 +2051,26 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     }
     wgpuQueueWriteBuffer(gGpu.queue, p->bTw, 0, tw.data(), tw.size() * 4);
 
-    char shape[512];
-    snprintf(shape, sizeof(shape),
-             "const NG: u32 = %du;\nconst LANES: u32 = %du;\nconst REGS: u32 = %du;\n"
-             "const CHUNK: u32 = %du;\nconst RF_ROWS: u32 = %du;\nconst CC_COLS: u32 = %du;\n"
-             "const SH_N: u32 = %du;\nconst ROW_T: u32 = %du;\nconst COL_T: u32 = %du;\n",
-             ngrid, p->lanes, p->regs, p->regs / p->lanes, p->rowsPerTG, p->colsPerTG,
-             std::max(p->rowsPerTG, p->colsPerTG) * ngrid, p->rowsPerTG * p->lanes, p->colsPerTG * p->lanes);
-    std::string fft = std::string(shape) + kCommon + kFft;
-    auto replace = [&](const std::string &from, const std::string &to) {
-        for (size_t at = 0; (at = fft.find(from, at)) != std::string::npos; at += to.size())
-            fft.replace(at, from.size(), to);
+    // The transform's kernels for one blocking: rows and columns a workgroup.
+    auto fftCode = [&](int rowsPer, int colsPer) {
+        char shape[512];
+        snprintf(shape, sizeof(shape),
+                 "const NG: u32 = %du;\nconst LANES: u32 = %du;\nconst REGS: u32 = %du;\n"
+                 "const CHUNK: u32 = %du;\nconst RF_ROWS: u32 = %du;\nconst CC_COLS: u32 = %du;\n"
+                 "const SH_N: u32 = %du;\nconst ROW_T: u32 = %du;\nconst COL_T: u32 = %du;\n",
+                 ngrid, p->lanes, p->regs, p->regs / p->lanes, rowsPer, colsPer,
+                 std::max(rowsPer, colsPer) * ngrid, rowsPer * p->lanes, colsPer * p->lanes);
+        std::string code = std::string(shape) + kCommon + kFft;
+        auto replace = [&](const std::string &from, const std::string &to) {
+            for (size_t at = 0; (at = code.find(from, at)) != std::string::npos; at += to.size())
+                code.replace(at, from.size(), to);
+        };
+        replace("DFT_REGS", "dft" + std::to_string(p->regs));
+        replace("DFT_LANES", "dft" + std::to_string(p->lanes));
+        replace("PERM_REGS", "perm" + std::to_string(p->regs));
+        replace("PERM_LANES", "perm" + std::to_string(p->lanes));
+        return code;
     };
-    replace("DFT_REGS", "dft" + std::to_string(p->regs));
-    replace("DFT_LANES", "dft" + std::to_string(p->lanes));
-    replace("PERM_REGS", "perm" + std::to_string(p->regs));
-    replace("PERM_LANES", "perm" + std::to_string(p->lanes));
 
     gGpu.error.clear();
     const std::string common = kCommon;
@@ -2076,6 +2080,49 @@ int luc_dev_init (int nslice, int npart, int ngrid, int nfield, int npol,
     p->kPush.pipeline = p->pipeline(common + kPush, "push");
     p->kDep.pipeline = p->pipeline(common + kDep, "deposit");
     p->kZero = p->bind(p->pipeline(kZero, "zero_src"), {{0, p->bSrcI}});
+    // The blocking is the Metal backend's unless this device is faster with one line a
+    // workgroup, which is measured here on the forward passes over the record, still
+    // all zeros. WebGPU has a workgroup's storage zeroed before its kernel runs. Firefox
+    // does that from one thread of the workgroup while the others wait, so the Metal
+    // blocking's 32 KB a workgroup at grid 256 cost about a hundred times the transform
+    // itself there: 0.67 s a step on a 96-plane window, against 0.09 s with one line.
+    // Chrome is a little faster with the Metal blocking. The lines are grouped
+    // differently and transformed alike, so the choice does not reach the result.
+    if (p->rowsPerTG > 1 || p->colsPerTG > 1) {
+        const FftPar probe = {1.0f, 1.0f, 1.0f, 0.0f, 1, 1, 1, 1, {1.0f, 0.0f, 1.0f, 0.0f}};
+        wgpuQueueWriteBuffer(gGpu.queue, p->uFwd, 0, &probe, sizeof(probe));
+        // A rows pass and a columns pass, repeated until the record has been through
+        // some sixty-four times: one pass over one plane is too short to time.
+        const int repeat = std::max(1, 64 / (int) p->nplanes());
+        auto timeShape = [&](int rowsPer, int colsPer) {
+            const std::string code = fftCode(rowsPer, colsPer);
+            const Kernel kr = p->bind(p->pipeline(code, "fft_rows"), {{0, p->bField}, {1, p->bTw}, {2, p->uFwd}});
+            const Kernel kc = p->bind(p->pipeline(code, "fft_cols"), {{0, p->bField}, {1, p->bTw}, {2, p->uFwd}});
+            double best = 1e300;
+            for (int i = 0; i < 3; i++) {
+                p->waitDone();
+                const double start = now();
+                p->submit([&](WGPUComputePassEncoder pass) {
+                    for (int r = 0; r < repeat; r++) {
+                        dispatch(pass, kr, (uint32_t) (ngrid / rowsPer), (uint32_t) p->nplanes());
+                        dispatch(pass, kc, (uint32_t) (ngrid / colsPer), (uint32_t) p->nplanes());
+                    }
+                });
+                p->waitDone();
+                best = std::min(best, now() - start);
+            }
+            p->stale = false;
+            return best;
+        };
+        const double blocked = timeShape(p->rowsPerTG, p->colsPerTG), single = timeShape(1, 1);
+        if (gGpu.error.empty() && single < 0.8 * blocked) {
+            fprintf(stderr, " ! WebGPU: the transform runs one line a workgroup, %.1f times faster on this device\n",
+                    blocked / single);
+            p->rowsPerTG = 1;
+            p->colsPerTG = 1;
+        }
+    }
+    const std::string fft = fftCode(p->rowsPerTG, p->colsPerTG);
     WGPUComputePipeline rows = p->pipeline(fft, "fft_rows");
     WGPUComputePipeline rowsFix = p->pipeline(fft, "fft_rows_fix");
     WGPUComputePipeline rowsMul = p->pipeline(fft, "fft_rows_mul");
