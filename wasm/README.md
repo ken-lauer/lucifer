@@ -26,7 +26,11 @@ python3 wasm/build_web.py      # The page -> wasm/build/web
 ```
 
 `LUCIFER_WASM_TC` and `BMAD_WASM_BUILD` name the two Bmad directories when they are not
-at the defaults in `wasm/env.sh`.
+at the defaults in `wasm/env.sh`. The archives and modules of the SDK that CI uses serve as
+well as a local Bmad build: unpack `bmad-wasm-sdk-linux-x86_64.tar.zst` from the release
+`wasm-sdk`, point `BMAD_WASM_BUILD` at its `bmad/`, and give `LUCIFER_WASM_TC` a directory
+holding its `toolchain/wasm` and `toolchain/prefix` beside a `build/` with a flang built
+for this machine, the SDK's own compiler being a Linux binary.
 
 Three programs are linked:
 
@@ -53,6 +57,9 @@ Three programs are linked:
   the page cannot read the stats file before the run ends. The phase timers go with
   it, so the page's summary of a run it cancelled still says where the time went. A
   cancelled run leaves no files: cancelling ends the worker, and its file system with it.
+  The page also asks for the particles of one slice, the one that radiates most, about
+  ten times a second, thinned to 4096 and narrowed to single precision
+  (`Module.onLuciferBunch`), for its phase-space plots.
 
 ## Limits
 

@@ -6,127 +6,169 @@
 <title>Lucifer in the browser</title>
 <style>
   :root {
-    --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6861; --line: #dcd8cf;
-    --accent: #b4451f; --accent-2: #2a6f97; --grid: #ece8df;
+    --bg: #f6f4ef; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6861; --line: #dcd8cf;
+    --accent: #b4451f; --accent-2: #2a6f97; --grid: #ece8df; --wash: #f1eee7;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --side: 360px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #161614; --panel: #1f1e1c; --ink: #ece9e2; --muted: #9a968c; --line: #35332f;
-      --accent: #ff8a5c; --accent-2: #7cc0e8; --grid: #2a2926;
+      --bg: #141413; --panel: #1e1d1b; --ink: #ece9e2; --muted: #9a968c; --line: #33312d;
+      --accent: #ff8a5c; --accent-2: #7cc0e8; --grid: #2a2926; --wash: #252421;
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { padding: 20px 16px 8px; max-width: 1200px; margin: 0 auto; }
-  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
-  header p { margin: 0; color: var(--muted); max-width: 70ch; }
-  main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 16px;
-         padding: 12px 16px 32px; max-width: 1200px; margin: 0 auto; }
-  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-            padding: 12px; min-width: 0; }
-  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
-       margin: 0 0 8px; font-weight: 600; }
-  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); display: flex; flex-direction: column;
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
   select, textarea, button { font: inherit; color: var(--ink); background: var(--bg);
                              border: 1px solid var(--line); border-radius: 6px; }
-  select { width: 100%; padding: 6px 8px; margin-bottom: 10px; }
-  textarea { width: 100%; height: 300px; padding: 8px; font: 12.5px/1.4 var(--mono);
-             resize: vertical; white-space: pre; }
-  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
-  button { padding: 7px 16px; cursor: pointer; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button { padding: 6px 14px; cursor: pointer; }
   button:disabled { opacity: 0.45; cursor: default; }
-  #status { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-  .note { color: var(--muted); font-size: 13px; justify-content: space-between; margin-top: 6px; }
-  .note button { padding: 3px 10px; font-size: 13px; }
-  code { font: 12.5px var(--mono); color: var(--ink); }
-  .tables { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 24px; align-items: start; }
-  @media (max-width: 1000px) { .tables { grid-template-columns: 1fr; } }
-  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.quiet { border-color: transparent; background: none; color: var(--muted); padding: 4px 8px; }
+  button.quiet:hover { color: var(--ink); background: var(--wash); }
+  code { font: 12.5px var(--mono); }
+
+  /* The toolbar: what to run, on what, and how far along it is. */
+  header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 16px;
+           background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 17px; margin: 0 6px 0 0; letter-spacing: -0.01em; }
+  header select { padding: 6px 8px; max-width: 100%; }
+  #example { flex: 0 1 340px; min-width: 0; }
+  .progress { flex: 1 1 220px; min-width: 160px; display: flex; align-items: center; gap: 10px; }
+  .bar { flex: 1; height: 6px; background: var(--grid); border-radius: 3px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width 0.15s linear; }
+  #status { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .body { flex: 1; min-height: 0; display: grid; grid-template-columns: var(--side) 1fr; }
+  .body.collapsed { grid-template-columns: 36px 1fr; }
+
+  /* The files of the example, and the editor on the one picked. */
+  aside { display: flex; flex-direction: column; min-height: 0; background: var(--panel);
+          border-right: 1px solid var(--line); }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 6px 14px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+       margin: 0; font-weight: 600; }
+  #files { display: flex; flex-direction: column; padding: 0 8px 8px; gap: 1px; }
+  #files button { text-align: left; border: 0; background: none; padding: 4px 8px; border-radius: 5px;
+                  font: 12.5px var(--mono); color: var(--muted); }
+  #files button:hover { background: var(--wash); }
+  #files button.on { background: var(--wash); color: var(--ink); }
+  #files button.runs::after { content: "runs"; float: right; font: 10px system-ui, sans-serif;
+                              text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
+  textarea { flex: 1; min-height: 160px; margin: 0 8px; padding: 8px; resize: none; white-space: pre;
+             font: 12.5px/1.45 var(--mono); background: var(--bg); }
+  .side-foot { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px 8px 14px;
+               color: var(--muted); font-size: 12.5px; }
+  .collapsed aside > :not(.side-head) { display: none; }
+  .collapsed .side-head { padding: 6px 2px; justify-content: center; }
+  .collapsed .side-head h2 { display: none; }
+
+  main { min-width: 0; overflow: auto; padding: 14px 16px 20px; display: grid; gap: 14px; align-content: start; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  .tile span { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .tile b { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  .plots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .plot { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px 2px; }
+  canvas { width: 100%; height: 230px; display: block; }
+  .plot.square canvas { height: 280px; }
+
+  .tabs { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .tabbar { display: flex; gap: 2px; padding: 6px 6px 0; border-bottom: 1px solid var(--line); }
+  .tabbar button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+                   color: var(--muted); padding: 6px 12px; }
+  .tabbar button.on { color: var(--ink); border-bottom-color: var(--accent); }
+  .tab { padding: 10px 14px; }
+  table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; min-width: 320px; }
   td { padding: 3px 0; border-bottom: 1px solid var(--grid); }
-  td:first-child { color: var(--muted); }
-  td:not(:first-child) { text-align: right; padding-left: 12px; }
-  .plots { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 1000px) { .plots { grid-template-columns: 1fr; } }
-  canvas { width: 100%; height: 240px; display: block; }
-  #log { font: 11.5px/1.2 var(--mono); white-space: pre; overflow: auto; max-height: 360px;
-         margin: 0; color: var(--ink); }
-  #outputs a { display: inline-block; margin: 0 12px 4px 0; color: var(--accent-2); font-size: 13px; }
-  .stack { display: grid; gap: 16px; align-content: start; min-width: 0; }
-  footer { max-width: 1200px; margin: 0 auto; padding: 0 16px 24px; color: var(--muted); font-size: 13px; }
+  td:first-child { color: var(--muted); padding-right: 28px; }
+  td:not(:first-child) { text-align: right; padding-left: 18px; }
+  #log { font: 11.5px/1.2 var(--mono); white-space: pre; overflow: auto; max-height: 420px; margin: 0; }
+  #outputs a { display: inline-block; margin: 0 14px 4px 0; color: var(--accent-2); font-size: 13px; }
+  .empty { color: var(--muted); font-size: 13px; }
+  footer { color: var(--muted); font-size: 12.5px; }
   footer a { color: inherit; }
+
+  @media (max-width: 900px) {
+    html, body { height: auto; }
+    .body, .body.collapsed { grid-template-columns: 1fr; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    textarea { min-height: 220px; }
+    .plots { grid-template-columns: 1fr; }
+    main { overflow: visible; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>Lucifer in the browser</h1>
-  <p>The FEL tracker and Bmad, compiled to WebAssembly and running on one thread of this
-     page. Nothing is sent anywhere: the run and its files stay in this tab.</p>
+  <h1>Lucifer</h1>
+  <select id="example" aria-label="Example"></select>
+  <select id="device" aria-label="Device">
+    <option value="off">CPU, one thread</option>
+    <option value="webgpu">WebGPU (single precision)</option>
+  </select>
+  <button id="run" class="primary" disabled>Run</button>
+  <button id="cancel" disabled>Cancel</button>
+  <div class="progress">
+    <div class="bar"><div id="bar"></div></div>
+    <span id="status">Loading…</span>
+  </div>
 </header>
-<main>
-  <div class="stack">
-    <section>
-      <h2>Input</h2>
-      <label for="example">Example</label>
-      <select id="example"></select>
-      <label for="device">Device</label>
-      <select id="device">
-        <option value="off">CPU, one thread</option>
-        <option value="webgpu">WebGPU (single precision)</option>
-      </select>
-      <label for="file">File</label>
-      <select id="file"></select>
-      <textarea id="input" spellcheck="false"></textarea>
-      <div class="row note">
-        <span>Runs <code id="runs"></code></span>
-        <button id="reset" title="Restore every file of this example">Reset files</button>
+<div class="body" id="body">
+  <aside>
+    <div class="side-head">
+      <h2>Files</h2>
+      <button id="collapse" class="quiet" title="Hide or show the files">«</button>
+    </div>
+    <div id="files"></div>
+    <textarea id="input" spellcheck="false" aria-label="File contents"></textarea>
+    <div class="side-foot">
+      <span>Runs <code id="runs"></code></span>
+      <button id="reset" class="quiet" title="Restore every file of this example">Reset files</button>
+    </div>
+  </aside>
+  <main>
+    <div class="tiles">
+      <div class="tile"><span>Power</span><b id="t-power">—</b></div>
+      <div class="tile"><span>Window energy</span><b id="t-energy">—</b></div>
+      <div class="tile"><span>Bunching</span><b id="t-bunching">—</b></div>
+      <div class="tile"><span>Tracked to</span><b id="t-z">—</b></div>
+      <div class="tile"><span>Record</span><b id="t-record">—</b></div>
+      <div class="tile"><span>Run time</span><b id="t-time">—</b></div>
+    </div>
+    <div class="plots">
+      <div class="plot"><canvas id="power"></canvas></div>
+      <div class="plot"><canvas id="bunching"></canvas></div>
+      <div class="plot square"><canvas id="phase"></canvas></div>
+      <div class="plot square"><canvas id="transverse"></canvas></div>
+      <div class="plot" id="slice-a" hidden><canvas id="slicePower"></canvas></div>
+      <div class="plot" id="slice-b" hidden><canvas id="sliceBunching"></canvas></div>
+    </div>
+    <div class="tabs">
+      <div class="tabbar">
+        <button data-tab="timing" class="on">Timing</button>
+        <button data-tab="printout">Printout</button>
+        <button data-tab="files-out">Output files</button>
       </div>
-      <div class="row">
-        <button id="run" class="primary" disabled>Run</button>
-        <button id="cancel" disabled>Cancel</button>
-        <span id="status">Loading…</span>
-      </div>
-    </section>
-    <section>
-      <h2>Output files</h2>
-      <div id="outputs"><span id="status2" style="color: var(--muted); font-size: 13px">None yet.</span></div>
-    </section>
-  </div>
-  <div class="stack">
-    <section>
-      <h2>Along the line</h2>
-      <div class="plots">
-        <canvas id="power"></canvas>
-        <canvas id="bunching"></canvas>
-      </div>
-    </section>
-    <section id="summary" hidden>
-      <h2>Summary</h2>
-      <div class="tables">
-        <table id="result"></table>
+      <div class="tab" id="tab-timing">
         <table id="timing"></table>
+        <div class="empty" id="timing-empty">Where a run's time goes, once one has started.</div>
       </div>
-    </section>
-    <section id="slices" hidden>
-      <h2>Along the window, at the last record</h2>
-      <div class="plots">
-        <canvas id="slicePower"></canvas>
-        <canvas id="sliceBunching"></canvas>
+      <div class="tab" id="tab-printout" hidden><pre id="log"></pre></div>
+      <div class="tab" id="tab-files-out" hidden>
+        <div id="outputs"></div>
+        <div class="empty" id="outputs-empty">A finished run's files appear here. A cancelled run leaves none.</div>
       </div>
-    </section>
-    <section>
-      <h2>Printout</h2>
-      <pre id="log"></pre>
-    </section>
-  </div>
-</main>
-<footer>
-  Lucifer <span id="version"></span>, GPL-3.0-only (<a href="LICENSE">license</a>,
-  <a id="source" hidden>source</a>). Built with Bmad, HDF5, FFTW and toml-f.
-</footer>
+    </div>
+    <footer>
+      Lucifer <span id="version"></span>, FEL tracking in Bmad, compiled to WebAssembly. The run and
+      its files stay in this tab. GPL-3.0-only (<a href="LICENSE">license</a><span id="source-wrap" hidden>,
+      <a id="source">source</a></span>). Built with Bmad, HDF5, FFTW and toml-f.
+    </footer>
+  </main>
+</div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

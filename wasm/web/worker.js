@@ -9,8 +9,17 @@ self.onmessage = async ({ data }) => {
   const module = await createLuciferModule({
     print: (line) => self.postMessage({ type: "stdout", line }),
     printErr: (line) => self.postMessage({ type: "stdout", line }),
-    onLuciferRow: (row) =>
-      self.postMessage({ type: "row", row }, [row.slicePower.buffer, row.sliceBunching.buffer]),
+    onLuciferRow: (row) => {
+      // The particles shown are those of the slice that radiates most.
+      let brightest = 0;
+      for (let i = 1; i < row.slicePower.length; i++) {
+        if (row.slicePower[i] > row.slicePower[brightest]) brightest = i;
+      }
+      module.luciferBunchSlice = brightest;
+      self.postMessage({ type: "row", row }, [row.slicePower.buffer, row.sliceBunching.buffer]);
+    },
+    onLuciferBunch: (bunch) =>
+      self.postMessage({ type: "bunch", bunch }, [bunch.theta.buffer, bunch.delta.buffer, bunch.x.buffer, bunch.y.buffer]),
   });
   const { FS } = module;
 

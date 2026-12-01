@@ -28,3 +28,38 @@ EM_JS(void, lucifer_live_row, (int irec, int nrec, double z, double power, doubl
     sliceBunching: HEAPF64.slice(slice_bunching >> 3, (slice_bunching >> 3) + nslice),
   });
 });
+
+/* The slice whose particles the page wants with this record, 0-based, or -1 for none:
+ * Module.luciferBunchSlice, no oftener than the page can draw, and always at the last
+ * record so that the plot a finished run leaves is its final state. */
+EM_JS(int, lucifer_live_bunch_slice, (int nslice, int irec, int nrec), {
+  if (!Module.onLuciferBunch) return -1;
+  const now = performance.now();
+  if (irec < nrec && now - (Module.luciferBunchTime || 0) < 100) return -1;
+  Module.luciferBunchTime = now;
+  return Math.min(Math.max(Module.luciferBunchSlice | 0, 0), nslice - 1);
+});
+
+/* One slice's particles, thinned to a few thousand and narrowed to single precision,
+ * which is plenty for a scatter plot: the ponderomotive phase phi0 + ks z folded into one
+ * period, the relative momentum offset, and the transverse position. */
+EM_JS(void, lucifer_live_bunch, (int is, int n, const double *x, const double *y,
+                                 const double *z, const double *pz, double phi0,
+                                 double wavelength), {
+  const stride = Math.max(1, Math.ceil(n / 4096));
+  const count = Math.floor((n + stride - 1) / stride);
+  const theta = new Float32Array(count);
+  const delta = new Float32Array(count);
+  const px = new Float32Array(count);
+  const py = new Float32Array(count);
+  const ks = 2 * Math.PI / wavelength;
+  const twoPi = 2 * Math.PI;
+  for (let i = 0, j = 0; j < count; i += stride, j++) {
+    const t = (phi0 + ks * HEAPF64[(z >> 3) + i]) % twoPi;
+    theta[j] = t < 0 ? t + twoPi : t;
+    delta[j] = HEAPF64[(pz >> 3) + i];
+    px[j] = HEAPF64[(x >> 3) + i];
+    py[j] = HEAPF64[(y >> 3) + i];
+  }
+  Module.onLuciferBunch({ slice: is, n, theta, delta, x: px, y: py });
+});

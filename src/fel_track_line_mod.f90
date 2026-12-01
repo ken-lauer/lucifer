@@ -1213,8 +1213,19 @@ subroutine take_stats_record (with_angles)
 logical with_angles, serr
 #ifdef LUCIFER_WASM
 real(rp) live_pow, live_ene, live_bun, live_t(0:fel_t_n$)
-integer live_ip
+integer live_ip, live_is
 interface
+  function lucifer_live_bunch_slice (nslice, irec, nrec) bind(c) result (is)
+    use, intrinsic :: iso_c_binding
+    integer(c_int), value :: nslice, irec, nrec
+    integer(c_int) is
+  end function lucifer_live_bunch_slice
+  subroutine lucifer_live_bunch (is, n, x, y, z, pz, phi0, wavelength) bind(c)
+    use, intrinsic :: iso_c_binding
+    integer(c_int), value :: is, n
+    real(c_double), value :: phi0, wavelength
+    real(c_double) x(*), y(*), z(*), pz(*)
+  end subroutine lucifer_live_bunch
   subroutine lucifer_live_row (irec, nrec, z, power, energy, bunching, nslice, &
                                slice_power, slice_bunching, run_seconds, nphase, &
                                phase_seconds, phase_names, name_len) bind(c)
@@ -1236,9 +1247,16 @@ endif
 
 ! The WebAssembly build hands each record to the page as it is taken, since the page
 ! cannot read the stats file before the run ends (wasm/src/lucifer_live.c). The phase
-! timers go with it, so a run the page cancels still shows where its time went.
+! timers go with it, so a run the page cancels still shows where its time went. The page
+! also names one slice whose particles it wants, at the pace it draws them, or none.
 
 #ifdef LUCIFER_WASM
+live_is = lucifer_live_bunch_slice(size(fbeam%slice), stats%irec, stats%nrec)
+if (live_is >= 0 .and. live_is < size(fbeam%slice)) then
+  if (fbeam%slice(live_is+1)%n > 0) call lucifer_live_bunch (live_is, fbeam%slice(live_is+1)%n, &
+        fbeam%slice(live_is+1)%x, fbeam%slice(live_is+1)%y, fbeam%slice(live_is+1)%z, &
+        fbeam%slice(live_is+1)%pz, fbeam%phi0, fbeam%wavelength)
+endif
 call fel_stats_exit_light (stats, live_pow, live_ene, live_bun)
 do live_ip = 0, fel_t_n$
   live_t(live_ip) = fel_timer_seconds(live_ip)
