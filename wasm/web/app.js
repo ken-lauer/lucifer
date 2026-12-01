@@ -157,6 +157,61 @@ function scatterPlot(canvas, x, y, { color = "--accent", xRange, yRange, ...labe
   ctx.globalAlpha = 1;
 }
 
+// A histogram as an image, the count in a bin as the strength of the colour on a square
+// root scale, so that the thin edges of a distribution show beside its core.
+function heatPlot(canvas, counts, nx, ny, { color = "--accent", xRange, yRange, ...labels }) {
+  const made = frame(canvas, { ...labels, xRange, yRange });
+  let peak = 0;
+  for (const count of counts) if (count > peak) peak = count;
+  if (!made || !peak) return;
+  const { ctx, px, py } = made;
+  const probe = document.createElement("canvas").getContext("2d");
+  probe.fillStyle = cssColor(color);
+  probe.fillRect(0, 0, 1, 1);
+  const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+  const image = new ImageData(nx, ny);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const at = 4 * ((ny - 1 - j) * nx + i);
+      image.data[at] = r;
+      image.data[at + 1] = g;
+      image.data[at + 2] = b;
+      image.data[at + 3] = 255 * Math.sqrt(counts[j * nx + i] / peak);
+    }
+  }
+  const bins = document.createElement("canvas");
+  bins.width = nx;
+  bins.height = ny;
+  bins.getContext("2d").putImageData(image, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(bins, px(xRange[0]), py(yRange[1]), px(xRange[1]) - px(xRange[0]), py(yRange[0]) - py(yRange[1]));
+}
+
+function drawBunch() {
+  const momentum = "vertical: (p − p0) / p0";
+  if (bunch?.mode === "whole") {
+    const which = `${bunch.n} particles in ${bunch.nslice} slice${bunch.nslice > 1 ? "s" : ""}, binned`;
+    heatPlot($("phase"), bunch.long, bunch.nx, bunch.ny, {
+      title: "Longitudinal phase space", yLabel: which,
+      xLabel: `slice, with the ponderomotive phase as its fraction  ·  ${momentum}`,
+      xRange: [1, bunch.nslice + 1], yRange: bunch.d,
+    });
+    heatPlot($("transverse"), bunch.trans, bunch.nt, bunch.nt, {
+      title: "Transverse position", yLabel: "y (µm)", xLabel: "x (µm)", color: "--accent-2",
+      xRange: bunch.x.map((v) => v * 1e6), yRange: bunch.y.map((v) => v * 1e6),
+    });
+    return;
+  }
+  const which = bunch ? `slice ${bunch.slice + 1} of ${bunch.nslice}, ${bunch.theta.length} of ${bunch.n} particles` : "";
+  scatterPlot($("phase"), bunch?.theta, bunch?.delta, {
+    title: "Longitudinal phase space", yLabel: which, xLabel: `ponderomotive phase (rad)  ·  ${momentum}`,
+    xRange: [0, 2 * Math.PI], yRange: bunch ? span(bunch.delta, false) : null,
+  });
+  scatterPlot($("transverse"), bunch?.x.map((v) => v * 1e6), bunch?.y.map((v) => v * 1e6), {
+    title: "Transverse position", yLabel: "y (µm)", xLabel: "x (µm)", color: "--accent-2",
+  });
+}
+
 function fillTiles() {
   const row = lastRow;
   $("t-power").textContent = row ? si(row.power, "W") : "—";
@@ -190,14 +245,7 @@ function draw() {
     linePlot($("bunching"), z, rows.map((r) => r.bunching), {
       title: "Bunching |b|", xLabel: "z (m)", log: true, color: "--accent-2",
     });
-    const which = bunch ? `slice ${bunch.slice + 1}, ${bunch.theta.length} of ${bunch.n} particles` : "";
-    scatterPlot($("phase"), bunch?.theta, bunch?.delta, {
-      title: "Longitudinal phase space", yLabel: which, xLabel: "ponderomotive phase (rad)  ·  vertical: (p − p0) / p0",
-      xRange: [0, 2 * Math.PI], yRange: bunch ? span(bunch.delta, false) : null,
-    });
-    scatterPlot($("transverse"), bunch?.x.map((v) => v * 1e6), bunch?.y.map((v) => v * 1e6), {
-      title: "Transverse position", yLabel: "y (µm)", xLabel: "x (µm)", color: "--accent-2",
-    });
+    drawBunch();
     const multi = Boolean(lastRow && lastRow.slicePower.length > 1);
     $("slice-a").hidden = $("slice-b").hidden = !multi;
     if (multi) {
@@ -261,6 +309,7 @@ function showTab(name) {
 function finish(text) {
   worker?.terminate();
   worker = null;
+  $("bunch-note").hidden = true;
   runButton.disabled = false;
   cancelButton.disabled = true;
   statusText.textContent = text;
@@ -315,7 +364,7 @@ function run() {
   // first, so the worker puts the input file after them and the override goes last.
   const gpu = deviceSelect.value === "webgpu";
   worker.postMessage({
-    files, cwd: example.cwd, input: runInput, gpu,
+    files, cwd: example.cwd, input: runInput, gpu, bunchMode: $("bunch-mode").value,
     args: ["--progress", "none"], overrides: gpu ? ["run.device=webgpu"] : [],
   });
 }
@@ -326,6 +375,8 @@ cancelButton.onclick = () =>
 exampleSelect.onchange = () => selectExample(exampleSelect.value);
 inputArea.oninput = () => (files[openPath] = inputArea.value);
 $("reset").onclick = () => selectExample(exampleSelect.value);
+// A run takes the choice as it starts, so one made during a run waits for the next.
+$("bunch-mode").onchange = () => ($("bunch-note").hidden = !worker);
 $("collapse").onclick = () => {
   const collapsed = $("body").classList.toggle("collapsed");
   $("collapse").textContent = collapsed ? "»" : "«";
@@ -352,6 +403,7 @@ if (!navigator.gpu || typeof WebAssembly.Suspending !== "function") {
 } else if (params.get("device") === "webgpu") {
   deviceSelect.value = "webgpu";
 }
+if (params.get("bunch") === "whole") $("bunch-mode").value = "whole";
 selectExample(exampleSelect.value);
 runButton.disabled = false;
 statusText.textContent = "Ready";

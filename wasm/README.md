@@ -57,9 +57,11 @@ Three programs are linked:
   the page cannot read the stats file before the run ends. The phase timers go with
   it, so the page's summary of a run it cancelled still says where the time went. A
   cancelled run leaves no files: cancelling ends the worker, and its file system with it.
-  The page also asks for the particles of one slice, the one that radiates most, about
-  ten times a second, thinned to 4096 and narrowed to single precision
-  (`Module.onLuciferBunch`), for its phase-space plots.
+  The page also asks for particles for its phase-space plots (`Module.onLuciferBunch`),
+  as `Module.luciferBunchMode` says: the slice at the centre of the window about ten
+  times a second, thinned to 4096 points, or every slice four times a second, binned
+  into two histograms as they are read. The choice holds for a run, since the worker
+  hears nothing from the page while the program runs.
 
 ## Limits
 

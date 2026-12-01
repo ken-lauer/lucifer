@@ -2,24 +2,23 @@
 // state in module variables, and a run blocks its thread until it ends.
 
 self.onmessage = async ({ data }) => {
-  const { files, cwd, input, args = [], overrides = [], gpu = false } = data;
+  const { files, cwd, input, args = [], overrides = [], gpu = false, bunchMode = "center" } = data;
   // The module with the WebGPU backend is a build of its own: its waits on the device
   // suspend the WebAssembly stack (JSPI), which the CPU build does not ask of a browser.
   const { default: createLuciferModule } = await import(gpu ? "./lucifer-gpu.mjs" : "./lucifer.mjs");
   const module = await createLuciferModule({
     print: (line) => self.postMessage({ type: "stdout", line }),
     printErr: (line) => self.postMessage({ type: "stdout", line }),
-    onLuciferRow: (row) => {
-      // The particles shown are those of the slice that radiates most.
-      let brightest = 0;
-      for (let i = 1; i < row.slicePower.length; i++) {
-        if (row.slicePower[i] > row.slicePower[brightest]) brightest = i;
-      }
-      module.luciferBunchSlice = brightest;
-      self.postMessage({ type: "row", row }, [row.slicePower.buffer, row.sliceBunching.buffer]);
-    },
+    // Which particles the page plots, fixed for the run: this thread is in the program
+    // until the run ends and hears nothing from the page meanwhile.
+    luciferBunchMode: bunchMode,
+    onLuciferRow: (row) =>
+      self.postMessage({ type: "row", row }, [row.slicePower.buffer, row.sliceBunching.buffer]),
     onLuciferBunch: (bunch) =>
-      self.postMessage({ type: "bunch", bunch }, [bunch.theta.buffer, bunch.delta.buffer, bunch.x.buffer, bunch.y.buffer]),
+      self.postMessage(
+        { type: "bunch", bunch },
+        Object.values(bunch).filter((value) => value instanceof Float32Array).map((value) => value.buffer),
+      ),
   });
   const { FS } = module;
 

@@ -1220,9 +1220,9 @@ interface
     integer(c_int), value :: nslice, irec, nrec
     integer(c_int) is
   end function lucifer_live_bunch_slice
-  subroutine lucifer_live_bunch (is, n, x, y, z, pz, phi0, wavelength) bind(c)
+  subroutine lucifer_live_bunch (is, nslice, whole, n, x, y, z, pz, phi0, wavelength, n_wavelength) bind(c)
     use, intrinsic :: iso_c_binding
-    integer(c_int), value :: is, n
+    integer(c_int), value :: is, nslice, whole, n, n_wavelength
     real(c_double), value :: phi0, wavelength
     real(c_double) x(*), y(*), z(*), pz(*)
   end subroutine lucifer_live_bunch
@@ -1248,15 +1248,17 @@ endif
 ! The WebAssembly build hands each record to the page as it is taken, since the page
 ! cannot read the stats file before the run ends (wasm/src/lucifer_live.c). The phase
 ! timers go with it, so a run the page cancels still shows where its time went. The page
-! also names one slice whose particles it wants, at the pace it draws them, or none.
+! also says what particles it wants, at the pace it draws them: none, one slice, or with -2
+! every slice in turn, which it bins as they come.
 
 #ifdef LUCIFER_WASM
 live_is = lucifer_live_bunch_slice(size(fbeam%slice), stats%irec, stats%nrec)
-if (live_is >= 0 .and. live_is < size(fbeam%slice)) then
-  if (fbeam%slice(live_is+1)%n > 0) call lucifer_live_bunch (live_is, fbeam%slice(live_is+1)%n, &
-        fbeam%slice(live_is+1)%x, fbeam%slice(live_is+1)%y, fbeam%slice(live_is+1)%z, &
-        fbeam%slice(live_is+1)%pz, fbeam%phi0, fbeam%wavelength)
-endif
+do live_ip = 1, size(fbeam%slice)
+  if (live_is /= -2 .and. live_is /= live_ip - 1) cycle
+  call lucifer_live_bunch (live_ip - 1, size(fbeam%slice), merge(1, 0, live_is == -2), fbeam%slice(live_ip)%n, &
+        fbeam%slice(live_ip)%x, fbeam%slice(live_ip)%y, fbeam%slice(live_ip)%z, &
+        fbeam%slice(live_ip)%pz, fbeam%phi0, fbeam%wavelength, fbeam%n_wavelength)
+enddo
 call fel_stats_exit_light (stats, live_pow, live_ene, live_bun)
 do live_ip = 0, fel_t_n$
   live_t(live_ip) = fel_timer_seconds(live_ip)
