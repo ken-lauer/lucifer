@@ -25,6 +25,7 @@ let lastRow = null;
 let bunch = null;
 let dirty = false;
 let startTime = 0;
+let extraKeys = [];
 
 function cssColor(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -365,7 +366,7 @@ function run() {
   const gpu = deviceSelect.value === "webgpu";
   worker.postMessage({
     files, cwd: example.cwd, input: runInput, gpu, bunchMode: $("bunch-mode").value,
-    args: ["--progress", "none"], overrides: gpu ? ["run.device=webgpu"] : [],
+    args: ["--progress", "none"], overrides: [...(gpu ? ["run.device=webgpu"] : []), ...extraKeys],
   });
 }
 
@@ -396,6 +397,9 @@ for (const [name, example] of Object.entries(examples)) {
   exampleSelect.append(new Option(`${name}: ${example.title}`, name));
 }
 const params = new URLSearchParams(location.search);
+// ?set=table.key=value, as many as wanted, sets keys of the input file as the command
+// line does. It is for trying a variation from a link.
+extraKeys = params.getAll("set");
 if (examples[params.get("example")]) exampleSelect.value = params.get("example");
 if (!navigator.gpu || typeof WebAssembly.Suspending !== "function") {
   deviceSelect.options[1].disabled = true;
