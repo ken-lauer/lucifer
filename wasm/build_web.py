@@ -21,8 +21,27 @@ from typing import Self
 
 from gen_ninja import ROOT, WASM, lucifer_version
 
-DEFAULT_EXAMPLES = ["steady_state", "frames", "chicane", "harmonics", "unaveraged"]
-TEXT_SUFFIXES = {".toml", ".bmad"}
+# The examples whose READMEs put a native run under a minute and that read nothing a
+# program outside this tree wrote, the quickest first.
+DEFAULT_EXAMPLES = [
+    "steady_state",
+    "frames",
+    "chicane",
+    "harmonics",
+    "crossed_undulator",
+    "unaveraged",
+    "mixed_line",
+    "taper",
+    "coherent_source",
+    "spontaneous",
+    "space_charge",
+    "migration",
+    "flash1",
+    "sase",
+    "sase_wake",
+    "bmad_wake",
+]
+TEXT_SUFFIXES = {".toml", ".bmad", ".wake"}
 
 
 @dataclass
