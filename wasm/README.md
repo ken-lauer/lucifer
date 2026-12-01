@@ -50,7 +50,9 @@ Three programs are linked:
   which fails the link on any other.
 - **Live records.** `take_stats_record` hands each stats record to
   `Module.onLuciferRow` under `#ifdef LUCIFER_WASM` (`wasm/src/lucifer_live.c`), since
-  the page cannot read the stats file before the run ends.
+  the page cannot read the stats file before the run ends. The phase timers go with
+  it, so the page's summary of a run it cancelled still says where the time went. A
+  cancelled run leaves no files: cancelling ends the worker, and its file system with it.
 
 ## Limits
 

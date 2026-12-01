@@ -1,9 +1,10 @@
-// The page: pick an example, edit its input file, run it in a worker and plot the
-// records as they arrive.
+// The page: pick an example, edit its files, run it in a worker and plot the records as
+// they arrive.
 
 const $ = (id) => document.getElementById(id);
 const exampleSelect = $("example");
 const inputArea = $("input");
+const fileSelect = $("file");
 const deviceSelect = $("device");
 const runButton = $("run");
 const cancelButton = $("cancel");
@@ -12,6 +13,10 @@ const logArea = $("log");
 const outputsBox = $("outputs");
 
 let examples = {};
+// The files of the example as the page has edited them, by path, and the input file the
+// run starts from: the last .toml of the example's own directory that was picked.
+let files = {};
+let runInput = "";
 let worker = null;
 let rows = [];
 let lastRow = null;
@@ -117,6 +122,7 @@ function draw() {
     linePlot($("bunching"), z, rows.map((r) => r.bunching), {
       title: "Bunching |b|", xLabel: "z [m]", log: true, color: "--accent-2",
     });
+    showSummary();
     const multi = lastRow && lastRow.slicePower.length > 1;
     $("slices").hidden = !multi;
     if (multi) {
@@ -130,9 +136,65 @@ function draw() {
   requestAnimationFrame(draw);
 }
 
+// A file's name as the example's directory sees it, the lattice one level up as ../.
+function shortName(path, cwd) {
+  if (path.startsWith(`${cwd}/`)) return path.slice(cwd.length + 1);
+  const parent = cwd.slice(0, cwd.lastIndexOf("/"));
+  return path.startsWith(`${parent}/`) ? `../${path.slice(parent.length + 1)}` : path;
+}
+
+function showFile(path) {
+  const example = examples[exampleSelect.value];
+  fileSelect.value = path;
+  inputArea.value = files[path];
+  const name = shortName(path, example.cwd);
+  if (name.endsWith(".toml") && !name.includes("/")) runInput = name;
+  $("runs").textContent = runInput;
+}
+
 function selectExample(name) {
   const example = examples[name];
-  inputArea.value = example.files[`${example.cwd}/${example.input}`];
+  files = { ...example.files };
+  runInput = example.input;
+  const paths = Object.keys(files).sort((a, b) => {
+    const [sa, sb] = [shortName(a, example.cwd), shortName(b, example.cwd)];
+    return (sa.startsWith("../") - sb.startsWith("../")) || (sb.endsWith(".toml") - sa.endsWith(".toml")) || sa.localeCompare(sb);
+  });
+  fileSelect.replaceChildren(...paths.map((path) => new Option(shortName(path, example.cwd), path)));
+  showFile(`${example.cwd}/${example.input}`);
+}
+
+function row(table, cells) {
+  const tr = table.insertRow();
+  for (const cell of cells) tr.insertCell().textContent = cell;
+}
+
+function si(value, unit) {
+  if (!Number.isFinite(value) || value === 0) return `0 ${unit}`;
+  const prefixes = ["a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T"];
+  const index = Math.max(0, Math.min(prefixes.length - 1, Math.floor(Math.log10(Math.abs(value)) / 3) + 6));
+  return `${(value / 10 ** (3 * (index - 6))).toPrecision(4)} ${prefixes[index]}${unit}`;
+}
+
+// Where the run stands and where its time went, from the last record the page was sent.
+// It is filled as the run goes, so a cancelled run leaves it standing.
+function showSummary() {
+  $("summary").hidden = !lastRow;
+  if (!lastRow) return;
+  const result = $("result");
+  const timing = $("timing");
+  result.replaceChildren();
+  timing.replaceChildren();
+  row(result, ["record", `${lastRow.irec} of ${lastRow.nrec}`]);
+  row(result, ["tracked to", `${lastRow.z.toFixed(3)} m`]);
+  row(result, ["power", si(lastRow.power, "W")]);
+  row(result, ["window energy", si(lastRow.energy, "J")]);
+  row(result, ["bunching", lastRow.bunching.toPrecision(4)]);
+  row(result, ["run", `${lastRow.runSeconds.toFixed(2)} s`]);
+  const phases = Object.entries(lastRow.phases).sort((a, b) => b[1] - a[1]);
+  for (const [name, seconds] of phases) {
+    row(timing, [name, `${seconds.toFixed(3)} s`, `${((100 * seconds) / lastRow.runSeconds).toFixed(0)} %`]);
+  }
 }
 
 function finish(text) {
@@ -145,7 +207,6 @@ function finish(text) {
 
 function run() {
   const example = examples[exampleSelect.value];
-  const files = { ...example.files, [`${example.cwd}/${example.input}`]: inputArea.value };
   rows = [];
   lastRow = null;
   dirty = true;
@@ -185,14 +246,18 @@ function run() {
   // first, so the worker puts the input file after them and the override goes last.
   const gpu = deviceSelect.value === "webgpu";
   worker.postMessage({
-    files, cwd: example.cwd, input: example.input, gpu,
+    files, cwd: example.cwd, input: runInput, gpu,
     args: ["--progress", "none"], overrides: gpu ? ["run.device=webgpu"] : [],
   });
 }
 
 runButton.onclick = run;
-cancelButton.onclick = () => finish("Cancelled");
+cancelButton.onclick = () =>
+  finish(lastRow ? `Cancelled at record ${lastRow.irec} of ${lastRow.nrec}` : "Cancelled");
 exampleSelect.onchange = () => selectExample(exampleSelect.value);
+fileSelect.onchange = () => showFile(fileSelect.value);
+inputArea.oninput = () => (files[fileSelect.value] = inputArea.value);
+$("reset").onclick = () => selectExample(exampleSelect.value);
 new ResizeObserver(() => (dirty = true)).observe(document.body);
 
 const manifest = await (await fetch("examples.json")).json();

@@ -1212,14 +1212,17 @@ subroutine take_stats_record (with_angles)
 
 logical with_angles, serr
 #ifdef LUCIFER_WASM
-real(rp) live_pow, live_ene, live_bun
+real(rp) live_pow, live_ene, live_bun, live_t(0:fel_t_n$)
+integer live_ip
 interface
   subroutine lucifer_live_row (irec, nrec, z, power, energy, bunching, nslice, &
-                               slice_power, slice_bunching) bind(c)
+                               slice_power, slice_bunching, run_seconds, nphase, &
+                               phase_seconds, phase_names, name_len) bind(c)
     use, intrinsic :: iso_c_binding
-    integer(c_int), value :: irec, nrec, nslice
-    real(c_double), value :: z, power, energy, bunching
-    real(c_double) slice_power(*), slice_bunching(*)
+    integer(c_int), value :: irec, nrec, nslice, nphase, name_len
+    real(c_double), value :: z, power, energy, bunching, run_seconds
+    real(c_double) slice_power(*), slice_bunching(*), phase_seconds(*)
+    character(kind=c_char) phase_names(*)
   end subroutine lucifer_live_row
 end interface
 #endif
@@ -1232,12 +1235,17 @@ if (serr) then
 endif
 
 ! The WebAssembly build hands each record to the page as it is taken, since the page
-! cannot read the stats file before the run ends (wasm/src/lucifer_live.c).
+! cannot read the stats file before the run ends (wasm/src/lucifer_live.c). The phase
+! timers go with it, so a run the page cancels still shows where its time went.
 
 #ifdef LUCIFER_WASM
 call fel_stats_exit_light (stats, live_pow, live_ene, live_bun)
+do live_ip = 0, fel_t_n$
+  live_t(live_ip) = fel_timer_seconds(live_ip)
+enddo
 call lucifer_live_row (stats%irec, stats%nrec, z_now, live_pow, live_ene, live_bun, stats%nslice, &
-                       stats%f_power(:, stats%irec), stats%bunching(:, stats%irec))
+                       stats%f_power(:, stats%irec), stats%bunching(:, stats%irec), &
+                       fel_timer_run_seconds(), fel_t_n$ + 1, live_t, fel_phase_name, len(fel_phase_name))
 #endif
 
 ! The frame series follows the comb. A frame carries the index of the row just taken,
