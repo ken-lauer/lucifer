@@ -1262,6 +1262,11 @@ void put_str (char *dst, int len, const std::string &src)
     snprintf(dst, (size_t) len, "%s", src.c_str());
 }
 
+double now ()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // The instance, the adapter and the device, made once and kept: luc_dev_available asks
 // before any run shape is known.
 struct Gpu {
@@ -1272,11 +1277,38 @@ struct Gpu {
     WGPULimits limits = WGPU_LIMITS_INIT;
     std::string name, reason, error;
     bool tried {false};
+    // The browser delivers completions late, from a timer, and waits are kicked (wait).
+    bool late {false};
 
+    // Wait for a future. Firefox delivers a completion, of submitted work or of a buffer's
+    // map, from a timer of 100 ms (Mozilla bug 1870699), so a wait there costs 100 ms
+    // whatever the work, and this backend waits at least once a step. A submit makes it
+    // poll at once. So where the probe in open() found completions late, the wait is a
+    // millisecond at a time with an empty command buffer submitted before each, which
+    // brings it to a millisecond or two. Elsewhere the wait is the plain one, and nothing
+    // is submitted that the run did not ask for.
     bool wait (WGPUFuture f)
     {
         WGPUFutureWaitInfo info {f, 0};
-        return wgpuInstanceWaitAny(instance, 1, &info, UINT64_MAX) == WGPUWaitStatus_Success;
+        if (!late) return wgpuInstanceWaitAny(instance, 1, &info, UINT64_MAX) == WGPUWaitStatus_Success;
+        for (;;) {
+            WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, nullptr);
+            WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+            wgpuQueueSubmit(queue, 1, &cb);
+            wgpuCommandBufferRelease(cb);
+            wgpuCommandEncoderRelease(enc);
+            const WGPUWaitStatus status = wgpuInstanceWaitAny(instance, 1, &info, 1000000);
+            if (status == WGPUWaitStatus_Success) return true;
+            if (status != WGPUWaitStatus_TimedOut) return false;
+        }
+    }
+
+    void waitIdle ()
+    {
+        WGPUQueueWorkDoneCallbackInfo cb = {};
+        cb.mode = WGPUCallbackMode_WaitAnyOnly;
+        cb.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void *, void *) {};
+        wait(wgpuQueueOnSubmittedWorkDone(queue, cb));
     }
 
     bool open ()
@@ -1347,16 +1379,23 @@ struct Gpu {
             return false;
         }
         queue = wgpuDeviceGetQueue(device);
+
+        // The probe: the second of two waits with nothing submitted. A timer's first tick
+        // can come at once and its second comes a whole period later, so the second is
+        // the one that tells. It is judged by what the browser does and not by its name,
+        // so one that mends its timer stops being kicked.
+        waitIdle();
+        const double start = now();
+        waitIdle();
+        late = (now() - start >= 0.05);
+        if (name.empty()) name = "an unnamed adapter";
+        if (late) name += ", completions late so waits are kicked";
         return true;
     }
 };
 
 Gpu gGpu;
 
-double now ()
-{
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 struct Bound { uint32_t binding; WGPUBuffer buffer; uint64_t offset = 0; uint64_t size = WGPU_WHOLE_SIZE; };
 

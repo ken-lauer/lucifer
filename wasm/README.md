@@ -201,6 +201,15 @@ and JSPI is in Chrome 158 and node 26. Other browsers and GPUs were not tried.
   ledger as energy: the escaped energy stood 1.7e-6 from the CPU's, against a bound of
   1.2e-6 and Metal's 4.4e-7. One Newton step back to unit length brings it to 6.6e-7.
   The transverse map's 3 ulp is probably the same cause, and was not treated.
+- **A browser that answers late.** Firefox delivers the completion of submitted work or
+  of a buffer's map from a timer of 100 ms (Mozilla bug 1870699), where Chrome takes
+  under a millisecond, and this backend waits at least once a step: `steady_state` took
+  100 ms a record in Firefox 161. A submit makes Firefox poll at once. So the backend
+  times an idle wait when it opens the device, and where that takes 50 ms or more it
+  waits a millisecond at a time with an empty command buffer submitted before each.
+  The printout's device line then says the waits are kicked. It is decided by the
+  timing and not by the browser's name. `wasm/test/webgpu_roundtrip.html` measures the
+  same thing with no Lucifer in it, opened from disk in any browser.
 - **JSPI through Fortran.** Tested before the backend existed: a run suspended 1105
   times from inside `take_stats_record` and finished with the same output. It adds
   nothing measurable to the module's size.
