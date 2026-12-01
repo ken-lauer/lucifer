@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebGPU round trips</title>
+<!--
+  How long a page waits for the GPU, measured with no Lucifer in it. Open this file in a
+  browser, from disk or from a server, and press Run.
+
+  Lucifer's WebGPU backend blocks on the device at least once a step: it waits for
+  submitted work, or maps a buffer to read a plane back. In Chrome such a wait is well
+  under a millisecond. Firefox delivers these completions from a timer of 100 ms
+  (POLL_TIME_MS in dom/webgpu/ipc/WebGPUParent.cpp, Mozilla bug 1870699), so every wait
+  costs 100 ms whatever the work. A submit also makes Firefox poll, and so does
+  presenting a frame, which two of the rows use.
+
+  The workaround is to submit an empty command buffer every millisecond while a wait is
+  pending. Whether to do it is decided by a probe and not by the browser's name: a wait
+  with nothing submitted, timed when the device is made. A browser that takes tens
+  of milliseconds over that delivers its completions late, whatever it is called, and
+  one that fixes its timer stops being kicked without anyone editing a list. The row
+  marked "as an application would" waits that way.
+-->
+<style>
+  :root { --bg: #f6f4ef; --panel: #fff; --ink: #1d1c1a; --muted: #6b6861; --line: #dcd8cf; --accent: #b4451f; --bad: #b4451f; --good: #2f7d4f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141413; --panel: #1e1d1b; --ink: #ece9e2; --muted: #9a968c; --line: #33312d; --accent: #ff8a5c; --bad: #ff8a5c; --good: #7fd6a0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 40px; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  p { margin: 0 0 12px; color: var(--muted); max-width: 70ch; }
+  button { font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 6px;
+           padding: 8px 18px; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .row { display: flex; align-items: center; gap: 12px; margin: 16px 0; flex-wrap: wrap; }
+  #status { color: var(--muted); font-size: 14px; }
+  .scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; white-space: normal; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  td small { display: block; color: var(--muted); }
+  .slow { color: var(--bad); font-weight: 600; }
+  .fast { color: var(--good); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; font-size: 13px; color: var(--muted); margin: 16px 0 0; }
+  dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+  canvas { position: fixed; right: 0; bottom: 0; width: 4px; height: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>WebGPU round trips</h1>
+  <p>How long this browser takes to answer a wait on the GPU: milliseconds for one wait, the
+     mean of <span id="count"></span> in a row. The work behind each wait is trivial, so a large
+     number is the browser's latency and not the GPU's.</p>
+  <div class="row">
+    <button id="run">Run</button>
+    <span id="status"></span>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>One wait</th><th>Page (ms)</th><th>Worker (ms)</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <dl id="about"></dl>
+</main>
+<script>
+const REPEAT = 20;
+
+// The measurement, as text, so that the page and a worker run the same code. It returns
+// milliseconds for one wait by case, or the reason there is none.
+const BENCH = `async function bench(report, canvas) {
+  if (!navigator.gpu) return { error: "no navigator.gpu in this context" };
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) return { error: "requestAdapter returned no adapter" };
+  const device = await adapter.requestDevice();
+  const info = adapter.info || {};
+  const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+  const data = device.createBuffer({ size: 1 << 20, usage });
+  const stage = device.createBuffer({ size: 4096, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const module = device.createShaderModule({ code:
+    "@group(0) @binding(0) var<storage, read_write> a: array<f32>;" +
+    "@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) { a[id.x] = a[id.x] + 1.0; }" });
+  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: data } }] });
+
+  const compute = () => {
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1024);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  };
+  const copy = () => {
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(data, 0, stage, 0, 4096);
+    device.queue.submit([enc.finish()]);
+  };
+  const map = async (wait = (p) => p) => { await wait(stage.mapAsync(GPUMapMode.READ)); stage.unmap(); };
+
+  // Wait on a promise while submitting an empty command buffer every millisecond or so,
+  // each of which makes Firefox poll its device. The pause matters: kicks in a tight loop
+  // back up the channel to the GPU process, and the answer then queues behind them.
+  const kicked = async (promise) => {
+    let done = false;
+    const settled = promise.then(() => (done = true), () => (done = true));
+    while (!done) {
+      device.queue.submit([device.createCommandEncoder().finish()]);
+      await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 1))]);
+    }
+    return promise;
+  };
+
+  // The probe: the second of two waits with nothing submitted. A timer's first tick can
+  // come at once, whenever the wait happens to start, and its second comes a whole
+  // period later, so the second is the one that tells. Past 50 ms the browser is
+  // delivering completions from a timer, and waits are kicked from here on.
+  await device.queue.onSubmittedWorkDone();
+  const probeStart = performance.now();
+  await device.queue.onSubmittedWorkDone();
+  const probe = performance.now() - probeStart;
+  const late = probe >= 50;
+  const wait = late ? kicked : (promise) => promise;
+
+  const time = async (name, body) => {
+    await body();
+    const start = performance.now();
+    for (let i = 0; i < ${REPEAT}; i++) await body();
+    report(name, (performance.now() - start) / ${REPEAT});
+  };
+
+  await time("auto", async () => { compute(); copy(); await map(wait); });
+  await time("idle", () => device.queue.onSubmittedWorkDone());
+  await time("work", async () => { compute(); await device.queue.onSubmittedWorkDone(); });
+  await time("read", async () => { compute(); copy(); await map(); });
+  await time("map", () => map());
+  await time("kick", async () => { compute(); copy(); await map(kicked); });
+
+  // The same device presenting a frame on every animation frame.
+  let presenting = false;
+  if (canvas && typeof requestAnimationFrame === "function") {
+    try {
+      const context = canvas.getContext("webgpu");
+      context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat() });
+      presenting = true;
+      const frame = () => {
+        if (!presenting) return;
+        const enc = device.createCommandEncoder();
+        enc.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(),
+                                                   loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] }).end();
+        device.queue.submit([enc.finish()]);
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await time("present", async () => { compute(); copy(); await map(); });
+    } catch (error) {
+      report("present", String(error.message || error));
+    }
+    presenting = false;
+  } else {
+    report("present", "no canvas here");
+  }
+  return { adapter: [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(", "), probe, late };
+}`;
+
+const CASES = [
+  ["auto", "A readback, as an application would", "kicked if the probe says completions come late"],
+  ["idle", "Wait for submitted work", "nothing submitted"],
+  ["work", "Compute, then wait for it", "one small compute pass"],
+  ["read", "Compute, copy, map to read", "what a readback is"],
+  ["map", "Map to read", "no work at all"],
+  ["kick", "The readback, kicking the queue", "an empty submit each millisecond while waiting"],
+  ["present", "The readback, while presenting", "a frame to a canvas each animation frame"],
+];
+
+const $ = (id) => document.getElementById(id);
+$("count").textContent = REPEAT;
+for (const [key, name, note] of CASES) {
+  const tr = $("rows").insertRow();
+  tr.insertCell().innerHTML = `${name}<small>${note}</small>`;
+  tr.insertCell().id = `page-${key}`;
+  tr.insertCell().id = `worker-${key}`;
+}
+
+function show(where, key, value) {
+  const cell = $(`${where}-${key}`);
+  if (typeof value !== "number") {
+    cell.textContent = value;
+    cell.className = "";
+    return;
+  }
+  cell.textContent = value < 10 ? value.toFixed(2) : value.toFixed(1);
+  cell.className = value >= 50 ? "slow" : value < 5 ? "fast" : "";
+}
+
+function about(entries) {
+  $("about").replaceChildren();
+  for (const [term, text] of entries) {
+    $("about").append(Object.assign(document.createElement("dt"), { textContent: term }),
+                      Object.assign(document.createElement("dd"), { textContent: text }));
+  }
+}
+
+async function run() {
+  $("run").disabled = true;
+  for (const [key] of CASES) for (const where of ["page", "worker"]) show(where, key, "…");
+  const bench = new Function(`${BENCH}; return bench;`)();
+
+  $("status").textContent = "Measuring on the page…";
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 4;
+  document.body.append(canvas);
+  let page;
+  try {
+    page = await bench((key, value) => show("page", key, value), canvas);
+  } catch (error) {
+    page = { error: String(error.message || error) };
+  }
+  canvas.remove();
+  if (page.error) for (const [key] of CASES) show("page", key, "—");
+
+  $("status").textContent = "Measuring in a worker…";
+  const worker = await new Promise((resolve) => {
+    const source = `${BENCH}
+      onmessage = async () => {
+        const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(4, 4) : null;
+        try { postMessage({ done: await bench((key, value) => postMessage({ key, value }), canvas) }); }
+        catch (error) { postMessage({ done: { error: String(error.message || error) } }); }
+      };`;
+    let made;
+    try {
+      made = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+    } catch (error) {
+      return resolve({ error: String(error.message || error) });
+    }
+    made.onerror = (event) => resolve({ error: event.message || "the worker failed to start" });
+    made.onmessage = ({ data }) => (data.done ? (made.terminate(), resolve(data.done)) : show("worker", data.key, data.value));
+    made.postMessage(0);
+  });
+  if (worker.error) for (const [key] of CASES) show("worker", key, "—");
+
+  const probed = (result) => result.error || `${result.probe.toFixed(1)} ms for an idle wait, so completions come ` +
+    (result.late ? "late and waits are kicked" : "promptly and waits are left alone");
+  about([
+    ["Probe, page", probed(page)],
+    ["Probe, worker", probed(worker)],
+    ["Named Firefox", /\bFirefox\//.test(navigator.userAgent) ? "yes, by its user agent, which the probe does not read" : "no"],
+    ["Browser", navigator.userAgent],
+    ["Adapter", page.adapter || page.error || "unnamed"],
+    ["Worker", worker.error || worker.adapter || "ran"],
+    ["Page", `${document.visibilityState}${document.hasFocus() ? ", focused" : ", not focused"}, ${location.protocol}`],
+  ]);
+  $("status").textContent = "Done.";
+  $("run").disabled = false;
+}
+
+$("run").onclick = run;
+if (new URLSearchParams(location.search).has("run")) run();
+</script>
+</body>
+</html>
